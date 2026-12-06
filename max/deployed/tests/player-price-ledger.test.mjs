@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {d1,g,h,iso,tip} from './study-journey-fixture.mjs';
 import {savePublishedForecast} from '../published-forecasts.mjs';
 import {recordQuotedDecisionsWithReceipt,settleQuotedDecisions} from '../odds-study.mjs';
@@ -104,4 +105,36 @@ test('prospective paired admission, same price/edition, rejected offers, indepen
   await settleQuotedDecisions(db,revised.final,revised.box);
   assert.equal(pick('player_price_settlements',one.id).status,'LOST');
   assert.equal(pick('odds_study_settlements',one.id).status,'WON');
+});
+
+test('the actual queued decision INSERT compiles under D1’s 100-level expression limit',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:tip-5*h});
+  const db=d1(),prepare=db.prepare;
+  let admissionSql;
+  db.prepare=sql=>{
+    if(sql.startsWith('INSERT INTO odds_study_decisions('))admissionSql=sql;
+    return prepare(sql);
+  };
+  const f=fixture(910011800,tip,[21]);
+  const e=await savePublishedForecast(db,f.game,iso(Date.now()),f.card);
+  await recordQuotedDecisionsWithReceipt(db,e,offers(f,f.players[0],20.5));
+  assert.ok(admissionSql,'captured the production admission statement');
+  const schema=prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid")
+    .all().results.map(row=>row.sql);
+  // node:sqlite does not expose sqlite3_limit. Python's standard SQLite binding
+  // lets us use exactly D1's limit, with the full schema and actual Worker SQL.
+  const probe=spawnSync('python3',['-c',`
+import json, sqlite3, sys
+source = json.load(sys.stdin)
+db = sqlite3.connect(':memory:')
+if not hasattr(db, 'setlimit'):
+    sys.exit(77)
+db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
+for stmt in source['schema']:
+    db.execute(stmt)
+sql = source['sql']
+db.execute('EXPLAIN ' + sql, [None] * sql.count('?')).fetchall()
+`],{input:JSON.stringify({schema,sql:admissionSql}),encoding:'utf8'});
+  if(probe.error?.code==='ENOENT'||probe.status===77)return t.skip('requires Python 3.11+ sqlite3.setlimit');
+  assert.equal(probe.status,0,probe.stderr||probe.error?.message);
 });

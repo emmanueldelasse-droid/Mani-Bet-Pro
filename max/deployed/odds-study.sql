@@ -102,34 +102,55 @@ CREATE TRIGGER IF NOT EXISTS player_price_protocol_keep_d BEFORE DELETE ON playe
 
 -- The baseline and challenger are sealed in ONE decision row, on the same pair of quotes.
 -- All existing odds_decision_* and published_forecasts guards also apply.
-CREATE TRIGGER IF NOT EXISTS player_price_pair_guard BEFORE INSERT ON odds_study_decisions
-WHEN json_type(NEW.payload,'$.player_price_variant') IS NOT NULL AND NOT EXISTS (
- SELECT 1 FROM json_each(NEW.payload) x JOIN player_price_protocol p ON p.id=json_extract(x.value,'$.model_version')
- WHERE x.key='player_price_variant' AND x.type='object' AND NEW.market='PLAYER_POINTS_OT'
- AND NEW.rule_id='published-sportsbook-markets-v1' AND p.activated_at<=json_extract(x.value,'$.information_at')
- AND strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(x.value,'$.information_at'))=json_extract(x.value,'$.information_at')
- AND json_extract(x.value,'$.information_at')<=NEW.decided_at
- AND json_type(x.value,'$.selected') IN ('true','false')
- AND json_extract(x.value,'$.stake_units')=json_extract(x.value,'$.selected')
- AND (json_type(x.value,'$.training.latest_available_at') IS NULL OR json_type(x.value,'$.training.latest_available_at')='null'
-   OR json_extract(x.value,'$.training.latest_available_at')<json_extract(x.value,'$.information_at'))
- AND EXISTS(SELECT 1 FROM odds_study_quotes o JOIN odds_study_quotes u ON u.id=json_extract(x.value,'$.under_quote_id')
-     WHERE o.id=json_extract(x.value,'$.over_quote_id') AND o.side='OVER' AND u.side='UNDER'
-      AND u.rule_id=o.rule_id AND o.rule_id=NEW.rule_id AND u.bookmaker=o.bookmaker AND o.bookmaker=NEW.bookmaker
-      AND u.match_id=o.match_id AND o.match_id=NEW.match_id AND u.market=o.market AND o.market=NEW.market
-      AND u.subject=o.subject AND o.subject=NEW.subject AND o.group_key=u.group_key AND o.observed_at=u.observed_at
-      AND json_extract(o.payload,'$.quoted_team_id')=json_extract(u.payload,'$.quoted_team_id')
-      AND EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.offered_quote_ids') offered WHERE offered.value=o.id)
-      AND EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.offered_quote_ids') offered WHERE offered.value=u.id)
-      AND o.received_at<=NEW.decided_at AND u.received_at<=NEW.decided_at AND p.activated_at<=o.observed_at
-      AND o.observed_at<=json_extract(x.value,'$.information_at')
-      AND o.decimal_odds=json_extract(x.value,'$.over_odds') AND u.decimal_odds=json_extract(x.value,'$.under_odds')
-      AND json_extract(o.payload,'$.line')=json_extract(u.payload,'$.line') AND json_extract(o.payload,'$.line')=json_extract(x.value,'$.line')
-      AND (json_extract(x.value,'$.selected')=0 OR (
-       json_extract(x.value,'$.reason')='SELECTED' AND json_extract(x.value,'$.decimal_odds')=CASE json_extract(x.value,'$.side')
-         WHEN 'OVER' THEN o.decimal_odds WHEN 'UNDER' THEN u.decimal_odds END)))
- )
-BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON'); END;
+-- Keep checks in separate statements: D1's SQL expression-depth limit is 100,
+-- including the decision's conditional INSERT and the parent-table triggers.
+CREATE TRIGGER IF NOT EXISTS player_price_pair_guard_v2 BEFORE INSERT ON odds_study_decisions
+WHEN json_type(NEW.payload,'$.player_price_variant') IS NOT NULL
+BEGIN
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE (
+   json_type(NEW.payload,'$.player_price_variant')='object' AND NEW.market='PLAYER_POINTS_OT'
+   AND NEW.rule_id='published-sportsbook-markets-v1' AND json_type(NEW.payload,'$.player_price_variant.selected') IN ('true','false')
+   AND json_extract(NEW.payload,'$.player_price_variant.stake_units')=json_extract(NEW.payload,'$.player_price_variant.selected')
+ ) IS NOT TRUE;
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE NOT EXISTS (
+   SELECT 1 FROM player_price_protocol p WHERE p.id=json_extract(NEW.payload,'$.player_price_variant.model_version')
+    AND p.activated_at<=json_extract(NEW.payload,'$.player_price_variant.information_at')
+    AND json_extract(NEW.payload,'$.player_price_variant.information_at')<=NEW.decided_at
+    AND strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(NEW.payload,'$.player_price_variant.information_at'))=
+      json_extract(NEW.payload,'$.player_price_variant.information_at')
+ );
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE
+   json_extract(NEW.payload,'$.player_price_variant.training.latest_available_at')>=json_extract(NEW.payload,'$.player_price_variant.information_at');
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE NOT EXISTS (
+   SELECT 1 FROM odds_study_quotes o,player_price_protocol p WHERE o.id=json_extract(NEW.payload,'$.player_price_variant.over_quote_id')
+    AND p.id=json_extract(NEW.payload,'$.player_price_variant.model_version')
+    AND p.activated_at<=o.observed_at AND o.observed_at<=json_extract(NEW.payload,'$.player_price_variant.information_at')
+    AND o.received_at<=NEW.decided_at AND o.side='OVER' AND o.rule_id=NEW.rule_id
+    AND o.bookmaker=NEW.bookmaker AND o.match_id=NEW.match_id AND o.market=NEW.market AND o.subject=NEW.subject
+    AND o.decimal_odds=json_extract(NEW.payload,'$.player_price_variant.over_odds')
+    AND json_extract(o.payload,'$.line')=json_extract(NEW.payload,'$.player_price_variant.line')
+ );
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE NOT EXISTS (
+   SELECT 1 FROM odds_study_quotes o,odds_study_quotes u WHERE o.id=json_extract(NEW.payload,'$.player_price_variant.over_quote_id')
+    AND u.id=json_extract(NEW.payload,'$.player_price_variant.under_quote_id') AND u.side='UNDER' AND u.received_at<=NEW.decided_at
+    AND o.rule_id=u.rule_id AND o.bookmaker=u.bookmaker AND o.match_id=u.match_id AND o.market=u.market AND o.subject=u.subject
+    AND o.group_key=u.group_key AND o.observed_at=u.observed_at
+    AND json_extract(o.payload,'$.quoted_team_id')=json_extract(u.payload,'$.quoted_team_id')
+    AND json_extract(o.payload,'$.line')=json_extract(u.payload,'$.line')
+    AND u.decimal_odds=json_extract(NEW.payload,'$.player_price_variant.under_odds')
+ );
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE
+   NOT EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.offered_quote_ids') WHERE value=json_extract(NEW.payload,'$.player_price_variant.over_quote_id')) OR
+   NOT EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.offered_quote_ids') WHERE value=json_extract(NEW.payload,'$.player_price_variant.under_quote_id'));
+ SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON') WHERE json_extract(NEW.payload,'$.player_price_variant.selected')=1 AND (
+   json_extract(NEW.payload,'$.player_price_variant.reason')='SELECTED' AND
+   json_extract(NEW.payload,'$.player_price_variant.decimal_odds')=CASE json_extract(NEW.payload,'$.player_price_variant.side')
+     WHEN 'OVER' THEN json_extract(NEW.payload,'$.player_price_variant.over_odds')
+     WHEN 'UNDER' THEN json_extract(NEW.payload,'$.player_price_variant.under_odds') END
+ ) IS NOT TRUE;
+END;
+-- Install v2 before retiring the original trigger so there is no unguarded write interval.
+DROP TRIGGER IF EXISTS player_price_pair_guard;
 
 CREATE TABLE IF NOT EXISTS player_price_settlements (
   id INTEGER PRIMARY KEY, decision_id INTEGER NOT NULL REFERENCES odds_study_decisions(id),
