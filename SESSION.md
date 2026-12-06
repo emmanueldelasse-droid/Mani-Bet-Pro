@@ -4,6 +4,8 @@
 
 Le Worker Max compare la règle de deux points et la variante à cote minimale au moment de la décision. Le suivi Winamax dispose de sa propre cohorte. [Protocole](docs/project/EXPERIMENTAL_FEATURES.md#max--points-joueurs-à-la-bonne-cote).
 
+Le contrôle de couverture indique les matchs publiés, les profils effectivement cotés et les décisions appariées pour chaque bookmaker. La relecture des reçus et des résultats respecte l’heure d’origine de chaque donnée. [Contrôles de production](max/deployed/release/README.md#contrôler-la-collecte-et-le-règlement-des-points-joueurs).
+
 ## ManiBetProMax · 24 novembre 2026 · livraison MacFly
 - Source de production Max · `max/deployed/` · base vérifiée `eaf50684b0a2a522ffdd2170ce3f92b727922063` ; ne pas repartir du prototype `max/wrangler.jsonc`.
 - Incident transmission · trois rapports de 06h44 UTC non reçus ; motif brut et archive initiale non retrouvés.

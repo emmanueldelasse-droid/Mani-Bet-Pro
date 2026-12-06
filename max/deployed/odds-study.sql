@@ -169,3 +169,9 @@ BEGIN SELECT RAISE(IGNORE); END;
 CREATE TRIGGER IF NOT EXISTS player_price_settlement_keep_u BEFORE UPDATE ON player_price_settlements BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_RESULT_FROZEN'); END;
 CREATE TRIGGER IF NOT EXISTS player_price_settlement_keep_d BEFORE DELETE ON player_price_settlements BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_RESULT_FROZEN'); END;
 INSERT OR IGNORE INTO player_price_protocol(id,parameters) VALUES('player-points-fair-price-v1','{"id":"player-points-fair-price-v1","simulation_only":true,"history_days":90,"min_expected_return":0.05,"min_observations":50,"min_matches":10,"min_similar_points_observations":12,"min_similar_points_matches":3,"points_radius":5,"minutes_radius":8,"pooled_prior_weight":24,"description":"On applique à la projection du jour les écarts entre points réels et prévus de joueurs ayant participé à des matchs antérieurs. On privilégie les projections proches en points et en minutes. La cote minimale vise 5 % de rendement théorique, remboursement inclus. Les probabilités sont conditionnelles à la participation du joueur."}');
+
+-- Resume the two arms from the last verified result pair without rewriting their history.
+CREATE TABLE IF NOT EXISTS player_price_result_checks (
+  match_id TEXT NOT NULL, tip TEXT NOT NULL, final_id INTEGER NOT NULL, box_id INTEGER NOT NULL,
+  PRIMARY KEY(match_id,tip)
+);

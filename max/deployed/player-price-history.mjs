@@ -6,6 +6,7 @@ import {PLAYER_PRICE_PROTOCOL} from './player-price-model.mjs';
 export const historySql = `WITH
  candidates AS MATERIALIZED (
   SELECT d.id,d.edition_id,d.match_id,d.subject player_id,d.decided_at,
+   coalesce(json_extract(d.payload,'$.player_price_variant.information_at'),d.decided_at) information_at,
    json_extract(d.payload,'$.projection') projected_points,
    CAST(json_extract(d.payload,'$.team_id') AS TEXT) team_id,
    row_number() OVER(PARTITION BY d.match_id,d.subject ORDER BY d.decided_at,d.id) priority
@@ -14,17 +15,30 @@ export const historySql = `WITH
    AND d.match_id<>?3 AND d.rule_id='published-sportsbook-markets-v1'
    AND json_type(d.payload,'$.projection') IN ('real','integer') AND json_extract(d.payload,'$.projection')>=0
    AND json_extract(d.payload,'$.reason') NOT IN ('PLAYER_TEAM_MISMATCH','CONFLICTING_OFFERS')
- ), editions AS MATERIALIZED (
-  SELECT p.id,p.tip,
-    coalesce(json_extract(p.payload,'$.study.pair.primary.player_points.home.players'),
-             json_extract(p.payload,'$.independent_analysis.advanced.player_points.home.players')) home,
-    coalesce(json_extract(p.payload,'$.study.pair.primary.player_points.away.players'),
-             json_extract(p.payload,'$.independent_analysis.advanced.player_points.away.players')) away
+ ), edition_times AS MATERIALIZED (
+  SELECT p.id,p.tip,p.published_at,
+    CASE WHEN CAST(json_extract(p.payload,'$.study.pair.primary.game_id') AS TEXT)=p.match_id THEN
+      strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(p.payload,'$.study.pair.primary.at')) END study_at,
+    strftime('%Y-%m-%dT%H:%M:%fZ',coalesce(json_extract(p.payload,'$.independent_analysis.advanced.forecast_calculated_at'),
+      json_extract(p.payload,'$.checked_at'))) advanced_at
   FROM published_forecasts p WHERE p.id IN (SELECT edition_id FROM candidates WHERE priority=1)
+ ), basis AS MATERIALIZED (
+  SELECT c.*,e.tip,
+    CASE WHEN e.study_at<=c.information_at THEN 'study' ELSE 'advanced' END source,
+    CASE WHEN e.study_at<=c.information_at THEN e.study_at ELSE e.advanced_at END forecast_at
+  FROM candidates c JOIN edition_times e ON e.id=c.edition_id
+  WHERE c.priority=1 AND e.published_at<=c.information_at AND c.decided_at<e.tip
+ ), player_lists AS MATERIALIZED (
+  SELECT b.edition_id,b.source,
+    json_extract(p.payload,CASE b.source WHEN 'study' THEN '$.study.pair.primary.player_points'
+      ELSE '$.independent_analysis.advanced.player_points' END) groups
+  FROM (SELECT DISTINCT edition_id,source FROM basis) b JOIN published_forecasts p ON p.id=b.edition_id
  ), minutes AS MATERIALIZED (
-  SELECT e.id,json_extract(j.value,'$.id') player,json_extract(j.value,'$.projected_minutes_if_active') minutes FROM editions e,json_each(e.home) j
-  UNION ALL
-  SELECT e.id,json_extract(j.value,'$.id'),json_extract(j.value,'$.projected_minutes_if_active') FROM editions e,json_each(e.away) j
+  SELECT l.edition_id,l.source,CAST(json_extract(j.value,'$.id') AS TEXT) player,
+    coalesce(json_extract(j.value,'$.projected_minutes_if_active'),json_extract(j.value,'$.minutes_if_active')) minutes,
+    coalesce(json_extract(j.value,'$.predicted_points_if_active'),json_extract(j.value,'$.points_if_active')) projected_points
+  FROM player_lists l,json_each(l.groups) side,json_each(side.value,'$.players') j
+  WHERE side.key IN ('home','away')
  ), observations AS MATERIALIZED (
   SELECT b.match_id,b.tip,b.recorded_at box_recorded,f.recorded_at final_recorded,b.payload,
    b.id box_id,f.id final_id
@@ -48,10 +62,11 @@ export const historySql = `WITH
  )
  SELECT c.match_id,c.player_id,c.projected_points,m.minutes projected_minutes,a.actual_points,a.available_at,
    c.id decision_id,c.edition_id,a.box_id,a.final_id
- FROM candidates c JOIN editions e ON e.id=c.edition_id
- JOIN actuals a ON a.match_id=c.match_id AND a.tip=e.tip AND a.team_id=c.team_id AND a.player_id=c.player_id
- LEFT JOIN minutes m ON m.id=c.edition_id AND CAST(m.player AS TEXT)=c.player_id
- WHERE c.priority=1 AND c.decided_at<e.tip ORDER BY c.match_id,c.player_id`;
+ FROM basis c
+ JOIN actuals a ON a.match_id=c.match_id AND a.tip=c.tip AND a.team_id=c.team_id AND a.player_id=c.player_id
+ JOIN minutes m ON m.edition_id=c.edition_id AND m.source=c.source AND m.player=c.player_id AND m.projected_points=c.projected_points
+ WHERE c.forecast_at<=c.information_at AND julianday(c.information_at)-julianday(c.forecast_at)<=8.0/24
+ ORDER BY c.match_id,c.player_id`;
 
 export async function readPlayerPriceHistory(store,at,matchId){
   // A fixed trailing window, relative to the information cutoff for this pair.

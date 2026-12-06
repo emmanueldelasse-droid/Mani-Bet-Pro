@@ -1,3 +1,4 @@
+import {readReportPlayerCoverage} from './research-player-coverage.mjs';
 import {PLAYER_PRICE_PROTOCOL} from './player-price-model.mjs';
 
 const paired = `SELECT d.id,d.bookmaker,d.match_id,d.edition_id,d.decided_at,d.payload,
@@ -35,12 +36,18 @@ SELECT a.bookmaker,a.arm,count(*) opportunities,sum(status!='PASS') selections,s
 FROM arms a LEFT JOIN concentration k ON k.bookmaker=a.bookmaker AND k.arm=a.arm GROUP BY a.bookmaker,a.arm`;
 const comparable = `(current_pick OR variant_pick) AND c_status NOT IN ('PENDING','UNSETTLEABLE')
    AND v_status NOT IN ('PENDING','UNSETTLEABLE')`;
-const cohortSummary = `${outcomes}
+const cohortSummary = `${outcomes}, selected_dates AS (
+  SELECT bookmaker,substr(tip,1,10) day,sum(${comparable}) completed,count(*) selected_rows
+  FROM outcomes WHERE current_pick OR variant_pick GROUP BY bookmaker,day
+), date_counts AS (
+  SELECT bookmaker,sum(completed=selected_rows) complete_days,sum(completed>0 AND completed<selected_rows) partial_days
+  FROM selected_dates GROUP BY bookmaker
+)
  SELECT bookmaker,count(*) opportunities,count(DISTINCT match_id) games,
    count(DISTINCT substr(tip,1,10)) dates,sum(current_pick AND variant_pick) both_selected,
-   sum(${comparable}) completed_pairs,count(DISTINCT CASE WHEN ${comparable} THEN substr(tip,1,10) END) completed_dates,
+   sum(${comparable}) completed_pairs,coalesce(max(complete_days),0) completed_dates,coalesce(max(partial_days),0) partially_completed_dates,
    sum(CASE WHEN ${comparable} THEN coalesce(v_net,0)-coalesce(c_net,0) END) paired_delta_units
- FROM outcomes GROUP BY bookmaker`;
+ FROM outcomes LEFT JOIN date_counts USING(bookmaker) GROUP BY bookmaker`;
 // Equity changes when a result or correction is registered; stakes for passes never enter the trajectory.
 const riskSummary = `WITH paired AS (${paired}), changes AS (
   SELECT p.bookmaker,'current' arm,p.id,s.id settlement_id,s.settled_at,coalesce(s.net_units,0) value
@@ -90,34 +97,64 @@ const passReasons = `WITH paired AS (${paired}), reasons AS (
   SELECT bookmaker,'current' arm,json_extract(payload,'$.reason') reason FROM paired WHERE NOT current_pick
   UNION ALL SELECT bookmaker,'variant',json_extract(payload,'$.player_price_variant.reason') FROM paired WHERE NOT variant_pick
 ) SELECT bookmaker,arm,reason,count(*) count FROM reasons GROUP BY bookmaker,arm,reason ORDER BY count DESC`;
+// Start with published games so a missing collection window remains visible.
+const coverageWindows = `WITH games AS (
+  SELECT p.match_id,p.tip,json_extract(p.payload,'$.home.name') home,json_extract(p.payload,'$.away.name') away
+  FROM published_forecast_heads h JOIN published_forecasts p ON p.id=h.edition_id
+  JOIN player_price_protocol pr ON pr.id=?1
+  WHERE p.tip>pr.activated_at AND p.tip>=?2 AND p.tip<=?3
+), profiles AS (
+  SELECT t.match_id,t.tip,count(*) projected,sum(t.status='OBSERVED') observed,
+    sum(t.status IN ('NOT_LISTED','NOT_VERIFIED_IN_INDEX')) outside_index
+  FROM games g JOIN player_odds_tasks t ON t.match_id=g.match_id AND t.tip=g.tip GROUP BY t.match_id,t.tip
+), decisions AS (
+  SELECT g.match_id,g.tip,
+    sum(d.bookmaker='DraftKings' AND json_extract(o.payload,'$.source')='LineSmart') linesmart_compared,
+    sum(d.bookmaker='Winamax') winamax_compared
+  FROM games g JOIN odds_study_decisions d ON d.match_id=g.match_id
+  JOIN odds_study_quotes o ON o.id=json_extract(d.payload,'$.player_price_variant.over_quote_id')
+  WHERE d.market='PLAYER_POINTS_OT' AND json_extract(d.payload,'$.tip')=g.tip
+    AND json_extract(d.payload,'$.player_price_variant.model_version')=?1 GROUP BY g.match_id,g.tip
+)
+SELECT g.*,w.status window_status,coalesce(t.projected,0) tracked_profiles,coalesce(t.observed,0) observed_profiles,
+  coalesce(t.outside_index,0) outside_index,coalesce(d.linesmart_compared,0) linesmart_compared,coalesce(d.winamax_compared,0) winamax_compared
+FROM games g LEFT JOIN player_odds_windows w ON w.match_id=g.match_id AND w.tip=g.tip
+LEFT JOIN profiles t ON t.match_id=g.match_id AND t.tip=g.tip LEFT JOIN decisions d ON d.match_id=g.match_id AND d.tip=g.tip
+ORDER BY g.tip,g.match_id`;
 const round=value=>Number.isFinite(value)?Number(value.toFixed(6)):null;
 function armSummary(stats,risk,reasons){
   const counts={};
   for(const key of ['selections','passes','settled','wins','losses','pushes','voids','pending','unsettleable','settled_dates'])counts[key]=stats?.[key]??0;
   return {...counts,net_units:round(stats?.net_units),net_excluding_top_two_dates:round(stats?.outside_top_two),roi:counts.settled?round(stats.net_units/counts.settled):null,
+    net_if_unsettleable_lost:counts.unsettleable?round((stats.net_units??0)-counts.unsettleable):null,
     max_drawdown_units:counts.settled?round(risk?.max_drawdown_units):null,pass_reasons:reasons};
 }
 function evidence(row){
   const {variant:raw,...r}=row,v=JSON.parse(raw);
   return {...r,current_pick:Boolean(r.current_pick),variant:v,pre_tip_verified:Boolean(r.pre_tip_verified)};
 }
-export async function playerPriceSummary(db){
+export async function playerPriceSummary(db,now=Date.now()){
   const store=db.withSession?db.withSession('first-primary'):db;
-  const [protocol,cohorts,stats,risks,reasons,recent,proof,excluded]=await store.batch([
+  const from=new Date(now-24*3600000).toISOString(),to=new Date(now+24*3600000).toISOString();
+  const statements=[
     'SELECT activated_at FROM player_price_protocol WHERE id=?',cohortSummary,countSummary,riskSummary,passReasons,recentDecisions,proofSummary,excludedReasons
-  ].map(sql=>store.prepare(sql).bind(PLAYER_PRICE_PROTOCOL.id)));
+  ].map(sql=>store.prepare(sql).bind(PLAYER_PRICE_PROTOCOL.id));
+  statements.push(store.prepare(coverageWindows).bind(PLAYER_PRICE_PROTOCOL.id,from,to));
+  const [protocol,cohorts,stats,risks,reasons,recent,proof,excluded,coverage]=await store.batch(statements);
+  const winamaxReports=await readReportPlayerCoverage(store);
   const byBook=new Map(cohorts.results.map(row=>[row.bookmaker,row]));
   const bookmakers=[...new Set(['Winamax','DraftKings',...byBook.keys(),...excluded.results.map(r=>r.bookmaker)])].map(bookmaker=>{
     const row=byBook.get(bookmaker);
     const arm=name=>armSummary(stats.results.find(r=>r.bookmaker===bookmaker&&r.arm===name),
       risks.results.find(r=>r.bookmaker===bookmaker&&r.arm===name),reasons.results.filter(r=>r.bookmaker===bookmaker&&r.arm===name)
         .map(({reason,count})=>({reason,count})));
-    return {bookmaker,opportunities:row?.opportunities??0,games:row?.games??0,dates:row?.dates??0,
+    return {bookmaker,...(bookmaker==='Winamax'?{reports:winamaxReports}:{}),opportunities:row?.opportunities??0,games:row?.games??0,dates:row?.dates??0,
       exclusions:excluded.results.filter(r=>r.bookmaker===bookmaker).map(({reason,count})=>({reason,count})),
       verified_pretip:proof.results.find(r=>r.bookmaker===bookmaker)?.verified_pretip??0,
-      completed_dates:row?.completed_dates??0,both_selected:row?.both_selected??0,completed_pairs:row?.completed_pairs??0,paired_delta_units:round(row?.paired_delta_units),
+      completed_dates:row?.completed_dates??0,partially_completed_dates:row?.partially_completed_dates??0,both_selected:row?.both_selected??0,completed_pairs:row?.completed_pairs??0,paired_delta_units:round(row?.paired_delta_units),
       current:arm('current'),variant:arm('variant'),recent:recent.results.filter(r=>r.bookmaker===bookmaker).map(evidence)};
   });
   return {simulation_only:true,model_version:PLAYER_PRICE_PROTOCOL.id,activated_at:protocol.results[0]?.activated_at??null,
+    coverage:{from,to,as_of:new Date(now).toISOString(),games:coverage.results},
     stake_units:1,min_expected_return:PLAYER_PRICE_PROTOCOL.min_expected_return,bookmakers};
 }

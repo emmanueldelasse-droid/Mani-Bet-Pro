@@ -6,6 +6,8 @@ import {savePublishedForecast} from '../published-forecasts.mjs';
 import {recordQuotedDecisionsWithReceipt,settleQuotedDecisions} from '../odds-study.mjs';
 import {readPlayerPriceHistory} from '../player-price-history.mjs';
 import {PLAYER_PRICE_PROTOCOL} from '../player-price-model.mjs';
+import {assessPublished} from '../published-evaluation.mjs';
+import {pairedBoxPriority,readPairedBoxNeeds,reconcilePairedResults} from '../player-price-reconciliation.mjs';
 
 const day=24*h;
 function fixture(id,start,ratings){
@@ -92,7 +94,20 @@ test('prospective paired admission, same price/edition, rejected offers, indepen
   assert.deepEqual((await read()).decisions,first.decisions,'retries cannot alter the pair or produce a second wager');
   move(tip);const late=await recordQuotedDecisionsWithReceipt(db,e,offers(f,f.players[5],20));assert.equal(late.receipt.reason,'TIP_REACHED');
   move(tip+3*h);const r=boxResult(f,[18,20,null,null,null,null]);
-  await settleQuotedDecisions(db,r.final,r.box);await settleQuotedDecisions(db,r.final,r.box);
+  // A collection previously stopped after the durable observations but before the two settlements.
+  await assessPublished(db,r.final,r.box);
+  const prepareBeforeFailure=db.prepare;
+  let injectFailure=true;
+  db.prepare=sql=>{
+    if(injectFailure && sql.includes('INSERT INTO player_price_settlements'))throw Error('interrupted settlement');
+    return prepareBeforeFailure(sql);
+  };
+  await assert.rejects(reconcilePairedResults(db,iso(Date.now())),/interrupted settlement/);
+  assert.equal(db.prepare('SELECT count(*) n FROM player_price_result_checks WHERE match_id=?').bind(f.game.id).first('n'),0);
+  injectFailure=false;
+  await reconcilePairedResults(db,iso(Date.now()));
+  assert.equal(await reconcilePairedResults(db,iso(Date.now())),0);
+  await settleQuotedDecisions(db,r.final,r.box);
   const pick=(table,id)=>db.prepare('SELECT status,net_units FROM '+table+' WHERE decision_id=? ORDER BY id DESC LIMIT 1').bind(id).first();
   assert.equal(pick('odds_study_settlements',one.id).status,'LOST');
   assert.equal(pick('player_price_settlements',one.id).status,'WON');
@@ -102,7 +117,14 @@ test('prospective paired admission, same price/edition, rejected offers, indepen
   assert.equal(pick('player_price_settlements',winamax.id).status,'WON');
   assert.equal(db.prepare('SELECT COUNT(*) n FROM player_price_settlements').first('n'),4);
   move(tip+4*h);const revised=boxResult(f,[22,20,null,null,null,null]);
-  await settleQuotedDecisions(db,revised.final,revised.box);
+  await assessPublished(db,revised.final,revised.box);
+  assert.equal(await reconcilePairedResults(db,iso(Date.now())),1);
+  // A stale KV replica plus a fresh team-score fetch must not reverse the correction.
+  move(tip+5*h);
+  await settleQuotedDecisions(db,{...r.final,fetched_at:iso(Date.now())},r.box);
+  assert.equal(await reconcilePairedResults(db,iso(Date.now())),0);
+  const requested=await readPairedBoxNeeds(db,iso(tip-day),iso(Date.now()));
+  assert.ok(requested.get(f.game.id+'/'+f.game.start).some(row=>row.subject==='1002'),'challenger-only picks require a verified box too');
   assert.equal(pick('player_price_settlements',one.id).status,'LOST');
   assert.equal(pick('odds_study_settlements',one.id).status,'WON');
 });
@@ -137,4 +159,25 @@ db.execute('EXPLAIN ' + sql, [None] * sql.count('?')).fetchall()
 `],{input:JSON.stringify({schema,sql:admissionSql}),encoding:'utf8'});
   if(probe.error?.code==='ENOENT'||probe.status===77)return t.skip('requires Python 3.11+ sqlite3.setlimit');
   assert.equal(probe.status,0,probe.stderr||probe.error?.message);
+});
+
+test('box collection rechecks incomplete player evidence and scheduled official corrections without repeated requests',()=>{
+  const f=fixture(910011900,tip,[21]);
+  const {final,box}=boxResult(f,[18]);
+  box.fetched_at=iso(tip+2*h);
+  const selected=[{subject:'1001',team_id:g.home.id}];
+  assert.equal(pairedBoxPriority(final,null,selected,tip+3*h),3);
+  assert.equal(pairedBoxPriority(final,box,selected,tip+3*h),0);
+  assert.equal(pairedBoxPriority(final,box,selected,tip+26*h),2);
+  box.fetched_at=iso(tip+26*h);
+  assert.equal(pairedBoxPriority(final,box,selected,tip+50*h),0);
+  assert.equal(pairedBoxPriority(final,box,selected,tip+74*h),2);
+  box.fetched_at=iso(tip+74*h);
+  assert.equal(pairedBoxPriority(final,box,selected,tip+100*h),0);
+  const incomplete=structuredClone(box);incomplete.teams[g.home.id].totals.points--;
+  assert.equal(pairedBoxPriority(final,incomplete,selected,tip+75*h),0);
+  assert.equal(pairedBoxPriority(final,incomplete,selected,tip+81*h),3);
+  assert.equal(pairedBoxPriority(final,incomplete,null,tip+81*h),0);
+  const absent=structuredClone(box);absent.teams[g.home.id].players=[];
+  assert.equal(pairedBoxPriority(final,absent,selected,tip+81*h),3);
 });

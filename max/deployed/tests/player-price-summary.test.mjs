@@ -9,15 +9,20 @@ import {PLAYER_PRICE_PROTOCOL} from '../player-price-model.mjs';
 const version=PLAYER_PRICE_PROTOCOL.id,day='2030-12-01T',at=day+'12:00:00.000Z',tip=day+'18:00:00.000Z';
 function fixture(){
   const raw=new DatabaseSync(':memory:');
-  raw.exec(`CREATE TABLE player_price_protocol(id TEXT,activated_at TEXT);
+  raw.exec(`CREATE TABLE macfly_inbox(id INTEGER,match_id TEXT,received_at TEXT,report_json TEXT);
+    CREATE TABLE player_price_protocol(id TEXT,activated_at TEXT);
     CREATE TABLE odds_study_decisions(id INTEGER,bookmaker TEXT,match_id TEXT,edition_id INT,
       decided_at TEXT,payload TEXT,market TEXT);
-    CREATE TABLE published_forecasts(id INT,published_at TEXT,tip TEXT,match_id TEXT);
+    CREATE TABLE published_forecasts(id INT,published_at TEXT,tip TEXT,match_id TEXT,payload TEXT);
+    CREATE TABLE published_forecast_heads(match_id TEXT,edition_id INT);
+    CREATE TABLE player_odds_windows(match_id TEXT,tip TEXT,status TEXT);
+    CREATE TABLE player_odds_tasks(match_id TEXT,tip TEXT,status TEXT);
     CREATE TABLE odds_study_quotes(id INT,observed_at TEXT,received_at TEXT,decimal_odds REAL,side TEXT,payload TEXT,bookmaker TEXT,match_id TEXT,subject TEXT,market TEXT,group_key TEXT);
     CREATE TABLE odds_study_settlements(id INTEGER,decision_id INT,settled_at TEXT,observed_at TEXT,status TEXT,net_units REAL);
     CREATE TABLE player_price_settlements(id INTEGER,decision_id INT,settled_at TEXT,observed_at TEXT,status TEXT,net_units REAL);`);
   raw.prepare('INSERT INTO player_price_protocol VALUES(?,?)').run(version,at);
-  raw.prepare('INSERT INTO published_forecasts VALUES(1,?,?,?)').run(at,tip,'401999999');
+  raw.prepare('INSERT INTO published_forecasts VALUES(1,?,?,?,?)').run(at,tip,'401999999','{}');
+  raw.prepare('INSERT INTO published_forecast_heads VALUES(?,1)').run('401999999');
   for(const [id,side,book] of [[11,'OVER','DraftKings'],[12,'UNDER','DraftKings'],[13,'OVER','Winamax'],[14,'UNDER','Winamax']]){
     raw.prepare('INSERT INTO odds_study_quotes VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,at,at,1.9,side,JSON.stringify({source_url:'https://example.test/'}),book,'401999999','7','PLAYER_POINTS_OT','price-group');
   }
@@ -46,12 +51,15 @@ test('cohorte appariée isolée par bookmaker, corrections tardives, un seul cô
     JSON.stringify({tip,selected:false,player_price_exclusion:{model_version:version,reason:'CONFLICTING_OFFERS'}}),'PLAYER_POINTS_OT');
   const data=await playerPriceSummary(store),[w,d]=data.bookmakers;
   assert.equal(data.activated_at,at);
+  assert.equal(w.current.net_if_unsettleable_lost,-1);
+  assert.equal(w.reports.reported_pairs,0);
   assert.deepEqual(w.exclusions,[{reason:'CONFLICTING_OFFERS',count:1}]);
   assert.deepEqual([d.opportunities,d.games,d.both_selected,d.completed_pairs,d.paired_delta_units],[4,1,1,2,-1.9]);
   assert.deepEqual([d.current.net_units,d.current.max_drawdown_units,d.current.roi,d.current.passes],[1.8,1,.9,2]);
   assert.deepEqual([d.variant.net_units,d.variant.pending,d.variant.roi,d.variant.passes],[-1,1,-1,2]);
   assert.equal(d.verified_pretip,4);
-  assert.equal(d.completed_dates,1);
+  assert.equal(d.completed_dates,0);
+  assert.equal(d.partially_completed_dates,1);
   assert.equal(d.current.net_excluding_top_two_dates,null);
   assert.equal(d.recent.every(row=>row.pre_tip_verified),true);
   assert.deepEqual(d.current.pass_reasons,[{reason:'BELOW_THRESHOLD',count:2}]);
@@ -60,6 +68,9 @@ test('cohorte appariée isolée par bookmaker, corrections tardives, un seul cô
   const later=await playerPriceSummary(store);
   assert.equal(later.bookmakers[0].recent[0].pre_tip_verified,false);
   assert.equal(later.bookmakers[1].verified_pretip,0);
+  settle('variant',3,6,'LOST',-1);
+  const closed=(await playerPriceSummary(store)).bookmakers[1];
+  assert.deepEqual([closed.completed_dates,closed.partially_completed_dates],[1,0]);
 });
 test('l’écran reste lisible pour un bookmaker sans prix et échappe les noms reçus',async()=>{
   const {store,add}=fixture();add(1,'DraftKings',true,true);
@@ -75,4 +86,20 @@ test('l’écran reste lisible pour un bookmaker sans prix et échappe les noms 
   assert.match(rendered,/Aucune paire de décisions sur une ligne de points joueurs de Winamax/);
   assert.match(rendered,/Actuel[\s\S]+Variante/);assert.match(rendered,/cote minimum/);assert.match(rendered,/&lt;Joueur&gt;/);
   assert.match(rendered,/Enregistrement avant match vérifié/);assert.doesNotMatch(rendered,/<Joueur>/);
+});
+
+test('la couverture conserve un match sans fenêtre, les joueurs sans prix et la provenance du bookmaker',async()=>{
+  const {store,raw,add}=fixture();
+  raw.prepare('INSERT INTO published_forecasts VALUES(2,?,?,?,?)').run(at,tip,'401999998','{}');
+  raw.prepare('INSERT INTO published_forecast_heads VALUES(?,2)').run('401999998');
+  raw.prepare('INSERT INTO player_odds_windows VALUES(?,?,?)').run('401999999',tip,'DONE');
+  for(const state of ['OBSERVED','NOT_VERIFIED_IN_INDEX','UNVERIFIED_OR_UNAVAILABLE']){
+    raw.prepare('INSERT INTO player_odds_tasks VALUES(?,?,?)').run('401999999',tip,state);
+  }
+  raw.prepare("UPDATE odds_study_quotes SET payload=? WHERE bookmaker='DraftKings'").run('{"source":"LineSmart"}');
+  add(1,'DraftKings',true,false);add(2,'Winamax',false,true);
+  const {coverage}=await playerPriceSummary(store,Date.parse(at));
+  const [unopened,closed]=coverage.games;
+  assert.equal(unopened.window_status,null);
+  assert.deepEqual([closed.tracked_profiles,closed.observed_profiles,closed.outside_index,closed.linesmart_compared,closed.winamax_compared],[3,1,1,1,1]);
 });

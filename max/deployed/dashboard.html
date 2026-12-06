@@ -1162,7 +1162,12 @@ function priceDecisionRow(row){
   (row.source_url?' '+sourceLink(row.source_url,'Source du prix'):'')+'</li>';
 }
 function priceBookPanel(b){
- const title='<h3>'+esc(b.bookmaker)+'</h3>';
+ const report=b.reports;
+ const audit=report?'<p>'+labCount(report.reports_received,'rapport MacFly reçu','rapports MacFly reçus')+' depuis l’activation · '+
+  labCount(report.reported_pairs,'paire Winamax déclarée','paires Winamax déclarées')+', '+numberFr(report.pairs_with_quote_receipts,0)+' avec deux prix confirmés.'+
+  (report.pairs_without_quote_receipts?' '+labCount(report.pairs_without_quote_receipts,'paire sans double reçu','paires sans double reçu')+'.':'')+
+  (report.reported_pairs?'':' La couverture du site reste inconnue.')+'</p>':'';
+ const title='<h3>'+esc(b.bookmaker)+'</h3>'+audit;
  const excluded=b.exclusions?.length?'<details><summary>Relevés exclus de la comparaison</summary><ul>'+b.exclusions.map(x=>'<li>'+priceReason(x.reason)+' ('+numberFr(x.count,0)+')</li>').join('')+'</ul></details>':'';
  if(!b.opportunities)return '<section class="price-book">'+title+'<p>Aucune paire de décisions sur une ligne de points joueurs de '+esc(b.bookmaker)+' depuis le lancement. Rendement indisponible.</p>'+excluded+'</section>';
  const units=n=>Number.isFinite(n)?signed(n)+' u':'—',tally=n=>numberFr(n,0);
@@ -1170,6 +1175,7 @@ function priceBookPanel(b){
   ['Gagnés / perdus',x=>tally(x.wins)+' / '+tally(x.losses)],['Égalités / annulations',x=>tally(x.pushes)+' / '+tally(x.voids)],
   ['En attente / non évaluables',x=>tally(x.pending)+' / '+tally(x.unsettleable)],['Gain net',x=>units(x.net_units)],
   ['Rendement sur mises réglées',x=>percent(x.roi)],['Baisse maximale',x=>units(x.max_drawdown_units)],['Gain hors deux meilleures dates',x=>units(x.net_excluding_top_two_dates)]];
+ if(b.current.unsettleable||b.variant.unsettleable)rows.push(['Gain si chaque issue non évaluable perd (hors paris en attente)',x=>units(x.net_if_unsettleable_lost)]);
  const reasons=[['Moteur actuel',b.current],['Variante',b.variant]].flatMap(([name,arm])=>
   (arm.pass_reasons??[]).map(r=>'<li>'+name+' · '+priceReason(r.reason)+' ('+tally(r.count)+')</li>')).join('');
  return '<section class="price-book">'+title+'<p>'+labCount(b.opportunities,'ligne comparée','lignes comparées')+' · '+labCount(b.games,'match','matchs')+' · '+labCount(b.dates,'date de match','dates de match')+' (UTC).</p><p>Décisions vérifiées avant l’entre-deux · '+tally(b.verified_pretip)+' / '+tally(b.opportunities)+'.'+
@@ -1178,16 +1184,34 @@ function priceBookPanel(b){
   rows.map(([label,format])=>'<tr><th scope="row">'+label+'</th><td>'+format(b.current)+'</td><td>'+format(b.variant)+'</td></tr>').join('')+'</tbody></table>'+
   (b.completed_pairs?'<p>Gain supplémentaire de la variante sur '+labCount(b.completed_pairs,'ligne entièrement réglée','lignes entièrement réglées')+' avec une sélection · <b>'+units(b.paired_delta_units)+'</b>.</p>':
    '<p>Différence de gain en attente de lignes entièrement réglées.</p>')+
-  '<p class="tiny">Dates avec une sélection comparable réglée · '+tally(b.completed_dates)+' (première revue à 30).</p>'+excluded+
+  '<p class="tiny">Journées entièrement réglées · '+tally(b.completed_dates)+' (première revue à 30). Journées partiellement réglées · '+tally(b.partially_completed_dates??0)+'.</p>'+excluded+
   (reasons?'<details><summary>Motifs des passes</summary><ul>'+reasons+'</ul></details>':'')+
   (b.recent?.length?'<details><summary>Dernières décisions avant match</summary><ul>'+b.recent.map(priceDecisionRow).join('')+'</ul></details>':'')+'</section>';
+}
+function priceCoveragePanel(coverage){
+ const games=coverage?.games??[];
+ if(!games.length)return '';
+ const state=g=>{if(g.window_status==='DONE')return 'Collecte terminée';
+  if(g.window_status==='EXPIRED'||(g.window_status==='OPEN'&&g.tip<=coverage.as_of))return 'Fenêtre expirée';
+  if(g.window_status==='OPEN')return 'Collecte en cours ou planifiée';
+  if(g.tip<=coverage.as_of)return 'Aucune fenêtre enregistrée avant le match';
+  if(Date.parse(g.tip)-Date.parse(coverage.as_of)>6*3600000)return 'Ouverture à venir';
+  return 'En attente d’ouverture';};
+ const row=g=>'<li><b>'+esc([g.away,g.home].filter(Boolean).join(' – ')||g.match_id)+'</b> · '+forecastTime(g.tip)+
+  '<br>'+state(g)+(g.tracked_profiles?' · '+labCount(g.tracked_profiles,'joueur suivi','joueurs suivis')+
+  ', '+numberFr(g.observed_profiles,0)+' avec deux prix DraftKings via LineSmart, '+numberFr(g.linesmart_compared,0)+' comparés.':'')+
+  (g.outside_index?' '+labCount(g.outside_index,'profil hors liste vérifiée','profils hors liste vérifiée')+'.':'')+
+  '<br>Winamax · '+labCount(g.winamax_compared,'ligne comparée','lignes comparées')+'.</li>';
+ return '<details class="price-book"><summary>Couverture des matchs publiés autour du contrôle ('+games.length+')</summary>'+
+  '<p>Matchs des dernières 24 heures et des prochaines 24 heures. Les joueurs sans prix restent visibles dans la couverture.</p><ul>'+
+  games.map(row).join('')+'</ul></details>';
 }
 function playerPricePanel(data){
  if(!data)return '<p>Le registre des points joueurs est momentanément indisponible.</p>';
  return '<p>Le moteur actuel et la variante examinent la même ligne, la même prévision et les deux prix du même bookmaker. Chaque sélection engage une unité virtuelle.</p>'+
   (Number.isFinite(data.min_expected_return)?'<p>La variante simule un pari quand son rendement estimé atteint '+percent(data.min_expected_return)+' au prix relevé, si l’historique comparable est suffisant.</p>':'')+
   (data.activated_at?'<p class="tiny">Début de la comparaison · '+forecastTime(data.activated_at)+'</p>':'<p>Activation en attente.</p>')+
-  data.bookmakers.map(priceBookPanel).join('');
+  priceCoveragePanel(data.coverage)+data.bookmakers.map(priceBookPanel).join('');
 }
 
 function oddsPanel(d,{compact=false,book='',market=''}={}){

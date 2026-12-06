@@ -45,43 +45,48 @@ function american(value){
 }
 const single=(iterable)=>{const values=[...iterable];return values.length===1?values[0]:null;};
 
-export function parsePlayerPointQuotes(html,game,player,observedAt){
-  if(typeof html!=='string'||html.length>maxBytes||!pastablePlayer(game,player))return [];
+function parseProfile(html,game,player,observedAt){
+  if(typeof html!=='string'||html.length>maxBytes||!pastablePlayer(game,player))return {quotes:[],reason:'INVALID_PROFILE_INPUT'};
   const now=Date.parse(observedAt),tip=Date.parse(game.start);
-  if(!Number.isFinite(now)||now>=tip)return [];
+  if(!Number.isFinite(now)||now>=tip)return {quotes:[],reason:'TIP_REACHED'};
   const team=sideNames.find(s=>String(game[s].id)===String(player.team_id));
   const profileUrl=origin+'/nba/props/'+slug(player.name)+'/';
   const roster=projectedRoster(game),local=single(roster.filter(p=>slug(p.name)===slug(player.name)));
-  if(!local||String(local.id)!==String(player.id)||local.team_id!==String(player.team_id))return [];
+  if(!local||String(local.id)!==String(player.id)||local.team_id!==String(player.team_id))return {quotes:[],reason:'PLAYER_IDENTITY_UNVERIFIED'};
   const profiles=[];
   for(const tag of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/ig)){
-    try{const item=JSON.parse(tag[1]);if(item['@type']==='ProfilePage')profiles.push(item);}catch{return [];}
+    try{const item=JSON.parse(tag[1]);if(item['@type']==='ProfilePage')profiles.push(item);}catch{return {quotes:[],reason:'PROFILE_FORMAT_UNVERIFIED'};}
   }
   const profile=single(profiles),person=profile?.mainEntity;
   if(profile?.url!==profileUrl||person?.['@type']!=='Person'||slug(person.name)!==slug(player.name)||
-    slugTeam(person.affiliation?.name)!==slugTeam(game[team].name))return [];
+    slugTeam(person.affiliation?.name)!==slugTeam(game[team].name))return {quotes:[],reason:'PLAYER_IDENTITY_UNVERIFIED'};
   const lead=single(html.matchAll(/<p class="pv-lead">([\s\S]*?)<\/p>/g))?.[1];
   const mode=single((lead??'').matchAll(/<a href="(nba\/games\/[^"]+)">([\s\S]*?)<\/a>/g));
-  if(!mode||mode[1]!==linkFor(game)||!text(mode[2]).endsWith(', '+localStamp(tip)))return [];
+  if(!mode||mode[1]!==linkFor(game)||!text(mode[2]).endsWith(', '+localStamp(tip)))return {quotes:[],reason:'MATCH_IDENTITY_UNVERIFIED'};
   const stamp=single(html.matchAll(/Lines from LineSmart data refreshed (\w{3}, \w{3} \d{1,2}, \d{4}\s*·\s*\d{1,2}:\d{2} [AP]M ET)/g))?.[1];
   const updated=stamp&&sourceInstant(stamp.replace(/\s+/g,' '));
-  if(!updated||Date.parse(updated)>now||now-Date.parse(updated)>3600000)return [];
+  if(!updated||Date.parse(updated)>now)return {quotes:[],reason:'PROVIDER_TIME_UNVERIFIED'};
+  if(now-Date.parse(updated)>3600000)return {quotes:[],reason:'STALE_PROVIDER_PRICES'};
   const blocks=html.split(/<div class="pp-row sx-prop">/).slice(1);
   const block=single(blocks.filter(b=>/^\s*<div class="pp-h">\s*<b>Points<\/b>/.test(b)));
-  if(!block||!block.includes('href="'+mode[1]+'"'))return [];
+  if(!block||!block.includes('href="'+mode[1]+'"'))return {quotes:[],reason:'POINTS_MARKET_UNAVAILABLE'};
   const table=single(block.split('</table>')[0].matchAll(/<table\b[^>]*>\s*<thead><tr><th>Book<\/th><th>Line<\/th><th>Over<\/th><th>Under<\/th><\/tr><\/thead><tbody>([\s\S]*?)<\/tbody>/g));
   const row=single((table?.[1]??'').matchAll(/<tr data-book="draftkings">([\s\S]*?)<\/tr>/g))?.[1];
-  if(!row)return [];
+  if(!row)return {quotes:[],reason:'DRAFTKINGS_PRICES_UNAVAILABLE'};
   const cells=[...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(m=>text(m[1]));
-  if(cells.length!==4||cells[0]!=='DraftKings'||!/^\d{1,2}(?:\.5)?$/.test(cells[1]))return [];
+  if(cells.length!==4||cells[0]!=='DraftKings'||!/^\d{1,2}(?:\.5)?$/.test(cells[1]))return {quotes:[],reason:'PRICE_FORMAT_UNVERIFIED'};
   const line=Number(cells[1]),prices=cells.slice(2).map(american);
-  if(line<=0||prices.some(p=>p===null))return [];
+  if(line<=0||prices.some(p=>p===null))return {quotes:[],reason:'PRICE_FORMAT_UNVERIFIED'};
   const base={verified:true,match_id:String(game.id),home_team_id:String(game.home.id),away_team_id:String(game.away.id),
     event_start:iso(tip),event_url:origin+'/'+mode[1],player_id:String(player.id),team_id:String(player.team_id),player_name:player.name,
     period:'FULL_GAME_OT',market:'PLAYER_POINTS_OT',bookmaker:'DraftKings',provider_id:'draftkings',source:'LineSmart',
     source_url:profileUrl,observed_at:iso(now),provider_updated_at:updated,rules_source_url:rules,
     early_exit_rule:'DK_NBA_FIRST_HALF_INJURY',group_key:profileUrl+'|'+updated+'|'+line};
-  return prices.map((price,i)=>({...base,side:i===0?'OVER':'UNDER',line,american_odds:price,decimal_odds:price<0?1+100/(-price):1+price/100}));
+  const quotes=prices.map((price,i)=>({...base,side:i===0?'OVER':'UNDER',line,american_odds:price,decimal_odds:price<0?1+100/(-price):1+price/100}));
+  return {quotes,reason:null};
+}
+export function parsePlayerPointQuotes(html,game,player,observedAt){
+  return parseProfile(html,game,player,observedAt).quotes;
 }
 export function listProjectedOddsPlayers(game){
   return projectedRoster(game).filter(p=>pastablePlayer(game,p)&&p.availability!=='OFFICIAL_OUT'&&p.status!=='OUT'&&p.reported_status!=='OUT')
@@ -117,19 +122,20 @@ async function boundedBody(response){
 }
 export async function fetchPlayerOddsProfile(game,player,{fetcher=fetch,clock=Date.now}={}){
   const source_url=origin+'/nba/props/'+slug(player.name)+'/';
-  let observed_at=iso(clock()),status='INELIGIBLE_PLAYER',quotes=[],retry_after=null;
+  let observed_at=iso(clock()),status='INELIGIBLE_PLAYER',reason=null,quotes=[],retry_after=null;
   const registered=listProjectedOddsPlayers(game).some(p=>String(p.id)===String(player.id)&&p.team_id===String(player.team_id)&&slug(p.name)===slug(player.name));
   if(registered && Date.parse(observed_at)<Date.parse(game.start)){
     try{
       const r=await fetcher(source_url,{redirect:'manual',headers:{Accept:'text/html'},signal:AbortSignal.timeout(5000)});
-      if(r.status===429)retry_after=r.headers.get('Retry-After');
+      if(r.status===429||r.status===503)retry_after=r.headers.get('Retry-After');
       const page=r.ok && (!r.url||r.url===source_url) && /^text\/html\b/i.test(r.headers.get('Content-Type')??'')?await boundedBody(r):null;
       observed_at=iso(clock());
-      quotes=page?parsePlayerPointQuotes(page,game,player,observed_at):[];
+      if(page)({quotes,reason}=parseProfile(page,game,player,observed_at));
+      else if(r.ok)reason='PROFILE_DOCUMENT_UNVERIFIED';
       status=quotes.length?'OBSERVED':r.ok?'UNVERIFIED_OR_UNAVAILABLE':'HTTP_'+r.status;
     }catch{observed_at=iso(clock());status='SOURCE_UNAVAILABLE';}
   }
-  return {quotes,lookup:{match_id:String(game.id),player_id:String(player.id),player_name:player.name,source_url,observed_at,status,retry_after}};
+  return {quotes,lookup:{match_id:String(game.id),player_id:String(player.id),player_name:player.name,source_url,observed_at,status,retry_after,reason}};
 }
 export async function fetchPlayerPointQuotes(games,{fetcher=fetch,limit=4,clock=Date.now}={}){
   const quotes=[],lookups=[];

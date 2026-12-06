@@ -38,3 +38,10 @@ CREATE TRIGGER IF NOT EXISTS odds_intake_audit_duplicate BEFORE INSERT ON odds_i
 WHEN EXISTS(SELECT 1 FROM odds_intake_history WHERE seq=NEW.seq) BEGIN SELECT RAISE(ABORT,'ODDS_INTAKE_AUDIT_FROZEN'); END;
 CREATE TRIGGER IF NOT EXISTS odds_intake_audit_keep BEFORE UPDATE ON odds_intake_history BEGIN SELECT RAISE(ABORT,'ODDS_INTAKE_AUDIT_FROZEN'); END;
 CREATE TRIGGER IF NOT EXISTS odds_intake_audit_preserve BEFORE DELETE ON odds_intake_history BEGIN SELECT RAISE(ABORT,'ODDS_INTAKE_AUDIT_FROZEN'); END;
+
+-- Final report screening. Unfinished groups stay eligible for private queue recovery.
+CREATE TABLE IF NOT EXISTS macfly_odds_report_checks (
+  receipt_id INTEGER PRIMARY KEY REFERENCES macfly_inbox(id),
+  checked_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  reason TEXT NOT NULL
+);

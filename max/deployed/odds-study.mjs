@@ -52,7 +52,8 @@ function validQuote(q,game,at,activation){
   const observed=utc(q.observed_at),updated=utc(q.provider_updated_at);
   if(q.source==='LineSmart' && (!updated || !observed || updated>observed || Date.parse(observed)-Date.parse(updated)>3600000))return false;
   if(!observed||observed<activation||observed>at||observed>=game.start)return false;
-  if(q.market==='PLAYER_POINTS_OT' && (!/^\d+$/.test(String(q.player_id??'')) || ![String(game.home.id),String(game.away.id)].includes(String(q.team_id))))return false;
+  if(q.market==='PLAYER_POINTS_OT' && (!/^\d+$/.test(String(q.player_id??'')) || ![String(game.home.id),String(game.away.id)].includes(String(q.team_id)) ||
+    !finite(q.line)||q.line<0||!Number.isSafeInteger(q.line*2)))return false;
   if(q.market!=='PLAYER_POINTS_OT' && q.player_id!=null)return false;
   return q.market==='MONEYLINE_OT'?q.line===null:finite(q.line);
 }
@@ -66,7 +67,7 @@ function sealed(q,game){
     provider_updated_at:utc(q.provider_updated_at),event_url:q.event_url??null,source:q.source,period:'FULL_GAME_OT',rules_source_url:q.rules_source_url??null,
     early_exit_rule:q.market==='PLAYER_POINTS_OT' && book==='DraftKings'?'DK_NBA_FIRST_HALF_INJURY':null,
     dnp_rule:q.dnp_rule==='VOID' && directDnpTerms(q.bookmaker,q.rules_source_url)?'VOID':null,
-    quoted_team_id:q.team_id??null,group_key:JSON.stringify([q.source,q.source_url,book,q.provider_id??null,q.group_key??null,quotedLine])};
+    quoted_team_id:q.team_id==null?null:String(q.team_id),group_key:JSON.stringify([q.source,q.source_url,book,q.provider_id??null,q.group_key??null,quotedLine])};
   return parsed;
 }
 function projected(game,market,playerId,at){
@@ -74,7 +75,7 @@ function projected(game,market,playerId,at){
   const own=study && String(study.game_id)===game.id && utc(study.at)&&utc(study.at)<=at;
   const forecastAt=utc(own?study.at:(adv?.forecast_calculated_at??game.checked_at));
   const f=own?study.forecast:adv?.forecast;
-  if(!forecastAt||Date.parse(at)-Date.parse(forecastAt)>8*3600000)return {value:null,reason:'FORECAST_UNAVAILABLE'};
+  if(!forecastAt||forecastAt>at||Date.parse(at)-Date.parse(forecastAt)>8*3600000)return {value:null,reason:'FORECAST_UNAVAILABLE'};
   if(market==='MONEYLINE_OT'){
     const p=f?.probability_home;
     return {value:finite(p)&&p>=0&&p<=1?p:null};
@@ -85,8 +86,9 @@ function projected(game,market,playerId,at){
       .map(p=>({...p,team_id:String(game[s].id)})));
     if(matches.length!==1)return {value:null,reason:'PLAYER_PROJECTION_UNAVAILABLE'};
     const p=matches[0],value=p.predicted_points_if_active??p.points_if_active;
+    const minutes=p.projected_minutes_if_active??p.minutes_if_active;
     const result={value,player_name:p.name??null,team_id:p.team_id,conditional:true,
-      minutes:finite(p.projected_minutes_if_active)?p.projected_minutes_if_active:null};
+      minutes:finite(minutes)&&minutes>=0?minutes:null};
     if(p.status==='OUT'||p.reported_status==='OUT'||p.availability==='OFFICIAL_OUT')return {...result,value:null,reason:'PLAYER_RULED_OUT'};
     return {...result,value:finite(value)&&value>=0?value:null};
   }
@@ -125,7 +127,8 @@ function choose(game,edition,offers,projection,resolution){
     projection:projection.value,conditional:projection.conditional??false,offered_quote_ids:offers.map(q=>q.id),selected:false,reason:null,stake_units:0};
   if(resolution.reason)return {...base,reason:resolution.reason};
   const [reference,other]=resolution.pair;
-  if(market==='PLAYER_POINTS_OT' && reference.quoted_team_id!==projection.team_id)return {...base,reason:'PLAYER_TEAM_MISMATCH'};
+  if(market==='PLAYER_POINTS_OT' && (reference.quoted_team_id!==other.quoted_team_id ||
+      (projection.team_id!=null && reference.quoted_team_id!==projection.team_id)))return {...base,reason:'PLAYER_TEAM_MISMATCH'};
   if(market==='MONEYLINE_OT'){
     base.market_favorite=reference.decimal_odds===other.decimal_odds?null:reference.decimal_odds<other.decimal_odds?'HOME':'AWAY';
     base.max_pick=!finite(projection.value)||projection.value===.5?null:projection.value>.5?'HOME':'AWAY';
@@ -216,11 +219,11 @@ export async function recordQuotedDecisionsWithReceipt(db,edition,quotes,asOf=ne
   if(saved.published_at>at)return finish([],'EDITION_NOT_YET_PUBLISHED');
   if(timing.server_now>=saved.tip || Date.now()>=Date.parse(saved.tip))return finish([],'TIP_REACHED');
   if(Date.parse(at)-Date.parse(timing.server_now)>maxClockLagMs)return finish([],'DATABASE_CLOCK_TOO_FAR_BEHIND');
-  const game=saved.visible,entries=[];
+  const entries=[];
   for(let i=0;i<observed.length;i++){
     const raw=observed[i];
-    if(!validQuote(raw,game,at,timing.activated_at)){items[i].reason=invalidReason(raw,game,at,timing.activated_at);continue;}
-    const q=sealed(raw,game);entries.push({q,encoded:JSON.stringify(q),receipt:items[i]});
+    if(!validQuote(raw,saved.visible,at,timing.activated_at)){items[i].reason=invalidReason(raw,saved.visible,at,timing.activated_at);continue;}
+    const q=sealed(raw,saved.visible);entries.push({q,encoded:JSON.stringify(q),receipt:items[i]});
   }
   // If a genuine observation itself is a few milliseconds ahead, wait once for the
   // primary database clock. An already older observation can be inserted immediately.
@@ -234,11 +237,22 @@ export async function recordQuotedDecisionsWithReceipt(db,edition,quotes,asOf=ne
   const decisionAt=at<receipt.server_at?at:receipt.server_at;
   if(Date.parse(saved.tip)-Date.parse(decisionAt)>ODDS_RULE.window_minutes*60000)return finish();
   const cutoff=new Date(Date.parse(decisionAt)-ODDS_RULE.max_quote_age_minutes*60000).toISOString();
-  const read=await store.prepare(`SELECT id,edition_id,payload,received_at FROM odds_study_quotes WHERE rule_id=? AND match_id=? AND observed_at>=?
-    AND observed_at<=? AND received_at<=${clock} ORDER BY observed_at DESC,id`).bind(ruleId,game.id,cutoff,decisionAt).all();
+  // Keep the original quote receipt. Both arms use the latest same-tip forecast
+  // actually published by decision time, even if an earlier edition captured it.
+  const head=await store.prepare('SELECT edition_id FROM published_forecast_heads WHERE match_id=?').bind(saved.match_id).first();
+  const current=head?.edition_id===saved.id?saved:await readPublishedForecast(store,saved.match_id,head?.edition_id??null);
+  if(!current||current.tip!==saved.tip)return finish([],'SCHEDULE_SUPERSEDED');
+  if(current.published_at>decisionAt)throw Error('ODDS_EDITION_CHANGED_DURING_ADMISSION');
+  const game=current.visible;
+  const read=await store.prepare(`SELECT q.id,q.edition_id,q.payload,q.received_at FROM odds_study_quotes q
+    JOIN published_forecasts p ON p.id=q.edition_id WHERE q.rule_id=? AND q.match_id=? AND p.tip=?
+    AND q.observed_at>=? AND q.observed_at<=? AND q.received_at<=${clock} ORDER BY q.observed_at DESC,q.id`)
+    .bind(ruleId,game.id,current.tip,cutoff,decisionAt).all();
   const grouped=new Map();
   for(const row of read.results){
     const q={...JSON.parse(row.payload),id:row.id,quote_edition_id:row.edition_id,received_at:row.received_at};
+    if(q.home_team_id!==String(game.home.id)||q.away_team_id!==String(game.away.id))continue;
+    if(q.quoted_team_id!=null)q.quoted_team_id=String(q.quoted_team_id);
     const key=JSON.stringify([q.bookmaker,q.market,q.player_id]);
     const group=grouped.get(key)??[];
     if(!group.length||group[0].observed_at===q.observed_at)group.push(q);
@@ -248,18 +262,24 @@ export async function recordQuotedDecisionsWithReceipt(db,edition,quotes,asOf=ne
   const existing=(await store.prepare('SELECT bookmaker,market,subject FROM odds_study_decisions WHERE rule_id=? AND match_id=?')
     .bind(ruleId,game.id).all()).results;
   const decided=new Set(existing.map(d=>JSON.stringify([d.bookmaker,d.market,d.subject||null])));
-  let protocol,history;
+  let protocol,history,technicalError;
   for(const [key,group] of grouped){
     if(decided.has(key))continue;
-    const first=group[0],projection=projected(game,first.market,first.player_id,decisionAt);
-    const resolution=resolveOffers(group,sidesFor[first.market]);
-    const d=choose(game,saved,group,projection,resolution);
+    const offers=group.filter(q=>q.source!=='LineSmart'||q.provider_updated_at>=cutoff);
+    if(!offers.length)continue;
+    const first=offers[0],projection=projected(game,first.market,first.player_id,decisionAt);
+    const resolution=resolveOffers(offers,sidesFor[first.market]);
+    const d=choose(game,current,offers,projection,resolution);
     if(!d)continue;
     if(d.market==='PLAYER_POINTS_OT'){
       if(protocol===undefined)protocol=await store.prepare('SELECT activated_at,parameters FROM player_price_protocol WHERE id=?')
         .bind(PLAYER_PRICE_PROTOCOL.id).first();
       // Activation and both offers must already exist. Never attach a variant to an old decision.
-      if(protocol && first.observed_at>=protocol.activated_at && decisionAt>=protocol.activated_at){
+      if(!protocol || protocol.parameters!==JSON.stringify(PLAYER_PRICE_PROTOCOL)){
+        technicalError=Error('PLAYER_PRICE_PROTOCOL_MISSING_OR_MISMATCHED');
+        continue;
+      }
+      if(first.observed_at>=protocol.activated_at && decisionAt>=protocol.activated_at){
         const [over,under]=resolution.pair??[];
         const exclusion=resolution.reason??(d.reason==='PLAYER_TEAM_MISMATCH' || over?.quoted_team_id!==under?.quoted_team_id
           ?'PLAYER_TEAM_MISMATCH':null);
@@ -268,13 +288,14 @@ export async function recordQuotedDecisionsWithReceipt(db,edition,quotes,asOf=ne
         }else{
           const target={match_id:game.id,projection:d.projection,projected_minutes:projection.minutes??null,
             line:over.line,over_odds:over.decimal_odds,under_odds:under.decimal_odds,at:decisionAt};
-          let blocked=finite(d.projection)?null:d.reason;
-          if(protocol.parameters!==JSON.stringify(PLAYER_PRICE_PROTOCOL))blocked='PROTOCOL_VERSION_MISMATCH';
-          if(!blocked && history===undefined){
+          const blocked=finite(d.projection)?null:d.reason;
+          if(!blocked && history===undefined && !technicalError){
             try{history=await readPlayerPriceHistory(store,decisionAt,game.id);}
-            catch(error){console.warn('PLAYER_PRICE_HISTORY_READ_FAILED',String(error?.message??error));history=null;}
+            catch(error){technicalError=Error('PLAYER_PRICE_HISTORY_READ_FAILED: '+String(error?.message??error));}
           }
-          if(!blocked && history===null)blocked='HISTORY_UNAVAILABLE';
+          // A temporary storage outage is never sealed as an economic abstention.
+          // Quotes are already durable. The ordinary queue retries this same pair.
+          if(!blocked && technicalError)continue;
           const result=pricePlayerPoints(target,blocked?[]:history);
           if(blocked)result.reason=blocked;
           const chosen=result.side==='OVER'?over:result.side==='UNDER'?under:null;
@@ -286,14 +307,23 @@ export async function recordQuotedDecisionsWithReceipt(db,edition,quotes,asOf=ne
         }
       }
     }
+    const evidence=resolution.pair??offers;
+    const expires=Math.min(...evidence.map(q=>Date.parse(q.source==='LineSmart'?q.provider_updated_at:q.observed_at)))+
+      ODDS_RULE.max_quote_age_minutes*60000;
     writes.push(store.prepare(`INSERT INTO odds_study_decisions(rule_id,edition_id,match_id,bookmaker,market,subject,quote_id,payload)
       SELECT ?,?,?,?,?,?,?,? WHERE ${clock}<? AND EXISTS
         (SELECT 1 FROM published_forecast_heads WHERE match_id=? AND edition_id=?)
         AND ${clock}<=? ON CONFLICT(rule_id,match_id,bookmaker,market,subject) DO NOTHING`)
-      .bind(ruleId,saved.id,game.id,d.bookmaker,d.market,d.player_id??'',d.quote_id??null,JSON.stringify(d),saved.tip,game.id,saved.id,
-        new Date(Date.parse(group[0].observed_at)+ODDS_RULE.max_quote_age_minutes*60000).toISOString()));
+      .bind(ruleId,current.id,game.id,d.bookmaker,d.market,d.player_id??'',d.quote_id??null,JSON.stringify(d),current.tip,game.id,current.id,new Date(expires).toISOString()));
   }
-  if(writes.length)await store.batch(writes);
+  if(writes.length){
+    const results=await store.batch(writes);
+    if(results.some(result=>result.meta?.changes===0)){
+      const after=await store.prepare('SELECT edition_id FROM published_forecast_heads WHERE match_id=?').bind(game.id).first();
+      if(after?.edition_id!==current.id)throw Error('ODDS_EDITION_CHANGED_DURING_ADMISSION');
+    }
+  }
+  if(technicalError)throw technicalError;
   const decisions=(await store.prepare('SELECT id,decided_at,payload FROM odds_study_decisions WHERE rule_id=? AND match_id=?').bind(ruleId,game.id).all()).results;
   return finish(decisions);
 }
@@ -310,7 +340,9 @@ function observedOutcome(d,game,box,at){
     if(!boxAt||boxAt<=game.start||boxAt>at||box?.game_id!==game.id||utc(box.start)!==utc(game.start) ||
       !['home','away'].every(s=>box.teams?.[String(game[s].id)]?.totals?.points===game[s].score))return null;
     const team=box.teams[String(d.team_id)],p=team?.players?.find(x=>String(x.id)===d.player_id);
-    observed=boxAt>observed?boxAt:observed;url=box.source_url??null;
+    // Player points are revised by the boxscore. A newer scoreboard fetch
+    // cannot make an older player stat line supersede a verified correction.
+    observed=boxAt;url=box.source_url??null;
     if(!url)return null;
     if(!p || !Number.isFinite(p.minutes)||p.minutes<=0){
       if(!team?.did_not_play?.some(x=>String(x.id)===d.player_id))return null;

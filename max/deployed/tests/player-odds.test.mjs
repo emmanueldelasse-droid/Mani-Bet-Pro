@@ -46,3 +46,14 @@ test('le profil joueur refuse aussi un corps de prix accompagné d’une redirec
   }});
   assert.equal(calls,1);assert.equal(result.lookups[0].status,'HTTP_302');assert.deepEqual(result.quotes,[]);
 });
+
+test('a stale provider timestamp and an absent book leave different evidence and neither produces prices',async()=>{
+  for(const [page,clock,reason] of [
+    [html,Date.parse(at)+2*3600000,'STALE_PROVIDER_PRICES'],
+    [html.replaceAll('data-book="draftkings"','data-book="other"'),Date.parse(at),'DRAFTKINGS_PRICES_UNAVAILABLE']
+  ]){
+    const read=await fetchPlayerPointQuotes([game],{clock:()=>clock,fetcher:async()=>new Response(page,{headers:{'Content-Type':'text/html'}})});
+    assert.equal(read.lookups[0].reason,reason);
+    assert.deepEqual(read.quotes,[]);
+  }
+});
