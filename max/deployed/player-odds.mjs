@@ -1,12 +1,14 @@
+import {playerMarketIndexUrl,lineSmartTeamSlug} from './player-market-index.mjs';
+
 // LineSmart displays both sides from one named sportsbook on the public player profile.
 // Its game summary only lists thresholds, so it cannot be used to invent prices.
+export const PLAYER_POINTS_PARSER_VERSION='linesmart-player-points-section-v2';
 const origin='https://linesmart.app';
 const rules='https://boothillcasino.com/wp-content/uploads/2026/10/KS-DKE-House-Rules-v13.0-EN-CLEAN-9.2.26.pdf';
 const maxBytes=160000;
 const sideNames=['away','home'];
 const numberId=id=>/^\d{1,16}$/.test(String(id??''));
 const slug=s=>String(s??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
-const slugTeam=s=>slug(s)==='la-clippers'?'los-angeles-clippers':slug(s);
 const iso=value=>new Date(value).toISOString();
 const ny=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',weekday:'short',year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});
 const month='Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
@@ -23,11 +25,6 @@ function sourceInstant(stamp){
   return answers.length===1?iso(answers[0]):null;
 }
 const text=html=>html.replace(/<!--[\s\S]*?-->/g,'').replace(/<[^>]*>/g,'').replace(/&nbsp;|&#160;|\s+/g,' ').replace(/&amp;/g,'&').trim();
-function linkFor(game){
-  const t=localParts(Date.parse(game.start));
-  const date=t.year+'-'+String(month.indexOf(t.month)+1).padStart(2,'0')+'-'+t.day.padStart(2,'0');
-  return 'nba/games/'+slugTeam(game.away.name)+'-at-'+slugTeam(game.home.name)+'-'+date+'/';
-}
 function pastablePlayer(game,player){
   if(game?.status!=='STATUS_SCHEDULED'||!numberId(game.id)||!numberId(game.home?.id)||!numberId(game.away?.id)||
      String(game.home.id)===String(game.away.id)||!Number.isFinite(Date.parse(game.start))||!player?.name||!numberId(player.id))return false;
@@ -45,6 +42,26 @@ function american(value){
 }
 const single=(iterable)=>{const values=[...iterable];return values.length===1?values[0]:null;};
 
+function marketCards(html){
+  const cards=[];
+  let start=null,depth=0;
+  for(const tag of html.matchAll(/<\/?div\b[^>]*>/gi)){
+    if(tag[0][1]==='/'){
+      if(start!==null&&--depth===0){
+        cards.push(html.slice(start,tag.index));
+        start=null;
+      }
+    }else{
+      const classes=tag[0].match(/\sclass\s*=\s*(["'])(.*?)\1/i)?.[2].split(/\s+/)??[];
+      if(classes.includes('pp-row')&&classes.includes('sx-prop')){
+        if(start!==null)return []; // A nested market cannot be attributed to one row.
+        start=tag.index+tag[0].length;
+      }
+      if(start!==null)depth++;
+    }
+  }
+  return start===null?cards:[];
+}
 function parseProfile(html,game,player,observedAt){
   if(typeof html!=='string'||html.length>maxBytes||!pastablePlayer(game,player))return {quotes:[],reason:'INVALID_PROFILE_INPUT'};
   const now=Date.parse(observedAt),tip=Date.parse(game.start);
@@ -59,25 +76,36 @@ function parseProfile(html,game,player,observedAt){
   }
   const profile=single(profiles),person=profile?.mainEntity;
   if(profile?.url!==profileUrl||person?.['@type']!=='Person'||slug(person.name)!==slug(player.name)||
-    slugTeam(person.affiliation?.name)!==slugTeam(game[team].name))return {quotes:[],reason:'PLAYER_IDENTITY_UNVERIFIED'};
+    lineSmartTeamSlug(person.affiliation?.name)!==lineSmartTeamSlug(game[team].name))return {quotes:[],reason:'PLAYER_IDENTITY_UNVERIFIED'};
   const lead=single(html.matchAll(/<p class="pv-lead">([\s\S]*?)<\/p>/g))?.[1];
   const mode=single((lead??'').matchAll(/<a href="(nba\/games\/[^"]+)">([\s\S]*?)<\/a>/g));
-  if(!mode||mode[1]!==linkFor(game)||!text(mode[2]).endsWith(', '+localStamp(tip)))return {quotes:[],reason:'MATCH_IDENTITY_UNVERIFIED'};
+  if(!mode||origin+'/'+mode[1]!==playerMarketIndexUrl(game)||!text(mode[2]).endsWith(', '+localStamp(tip)))return {quotes:[],reason:'MATCH_IDENTITY_UNVERIFIED'};
   const stamp=single(html.matchAll(/Lines from LineSmart data refreshed (\w{3}, \w{3} \d{1,2}, \d{4}\s*·\s*\d{1,2}:\d{2} [AP]M ET)/g))?.[1];
   const updated=stamp&&sourceInstant(stamp.replace(/\s+/g,' '));
   if(!updated||Date.parse(updated)>now)return {quotes:[],reason:'PROVIDER_TIME_UNVERIFIED'};
   if(now-Date.parse(updated)>3600000)return {quotes:[],reason:'STALE_PROVIDER_PRICES'};
-  const blocks=html.split(/<div class="pp-row sx-prop">/).slice(1);
-  const block=single(blocks.filter(b=>/^\s*<div class="pp-h">\s*<b>Points<\/b>/.test(b)));
-  if(!block||!block.includes('href="'+mode[1]+'"'))return {quotes:[],reason:'POINTS_MARKET_UNAVAILABLE'};
-  const table=single(block.split('</table>')[0].matchAll(/<table\b[^>]*>\s*<thead><tr><th>Book<\/th><th>Line<\/th><th>Over<\/th><th>Under<\/th><\/tr><\/thead><tbody>([\s\S]*?)<\/tbody>/g));
-  const row=single((table?.[1]??'').matchAll(/<tr data-book="draftkings">([\s\S]*?)<\/tr>/g))?.[1];
+  const block=single(marketCards(html).filter(b=>/^\s*<div class="pp-h">\s*<b>Points<\/b>/.test(b)));
+  const header=block?.match(/^\s*<div class="pp-h">([\s\S]*?)<\/div>/)?.[1];
+  if(!header||!header.includes('href="'+mode[1]+'"'))return {quotes:[],reason:'POINTS_MARKET_UNAVAILABLE'};
+  // The card's headline is a reference line. DraftKings can offer a different
+  // line on its named row; retain both pieces of evidence without substituting either.
+  const headingLine=header.match(/<span class="sx-line">\s*O\/U (\d+(?:\.5)?)\s*<\/span>/i);
+  const cardLine=headingLine?Number(headingLine[1]):null;
+  const priceTables=[];
+  for(const table of block.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)){
+    const header=table[1].match(/<thead\b[^>]*>([\s\S]*?)<\/thead>/i)?.[1];
+    const columns=[...(header??'').matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map(c=>text(c[1]));
+    if(columns.join('|')==='Book|Line|Over|Under')priceTables.push(table[1]);
+  }
+  if(priceTables.length>1)return {quotes:[],reason:'AMBIGUOUS_PRICE_TABLES'};
+  const body=priceTables[0]?.match(/<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i)?.[1];
+  const row=single((body??'').matchAll(/<tr data-book="draftkings">([\s\S]*?)<\/tr>/g))?.[1];
   if(!row)return {quotes:[],reason:'DRAFTKINGS_PRICES_UNAVAILABLE'};
   const cells=[...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(m=>text(m[1]));
   if(cells.length!==4||cells[0]!=='DraftKings'||!/^\d{1,2}(?:\.5)?$/.test(cells[1]))return {quotes:[],reason:'PRICE_FORMAT_UNVERIFIED'};
   const line=Number(cells[1]),prices=cells.slice(2).map(american);
   if(line<=0||prices.some(p=>p===null))return {quotes:[],reason:'PRICE_FORMAT_UNVERIFIED'};
-  const base={verified:true,match_id:String(game.id),home_team_id:String(game.home.id),away_team_id:String(game.away.id),
+  const base={verified:true,market_parser_version:PLAYER_POINTS_PARSER_VERSION,market_card_label:'Points',market_card_line:cardLine,match_id:String(game.id),home_team_id:String(game.home.id),away_team_id:String(game.away.id),
     event_start:iso(tip),event_url:origin+'/'+mode[1],player_id:String(player.id),team_id:String(player.team_id),player_name:player.name,
     period:'FULL_GAME_OT',market:'PLAYER_POINTS_OT',bookmaker:'DraftKings',provider_id:'draftkings',source:'LineSmart',
     source_url:profileUrl,observed_at:iso(now),provider_updated_at:updated,rules_source_url:rules,

@@ -5,7 +5,12 @@ const maxBytes=128*1024;
 const newYork=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
 const slug=name=>String(name??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
   .replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
-const teamSlug=name=>slug(name)==='la-clippers'?'los-angeles-clippers':slug(name);
+// The provider publishes both home and away fixture links under "la-clippers".
+// The Lakers use "los-angeles-lakers" and must retain their own identifier.
+export function lineSmartTeamSlug(name){
+  const value=slug(name);
+  return value==='los-angeles-clippers'?'la-clippers':value;
+}
 const aliases={GS:'GSW',NY:'NYK',NO:'NOP',SA:'SAS',UTAH:'UTA',WSH:'WAS',PHO:'PHX',BKN:'BKN'};
 const abbr=text=>aliases[text]??text;
 const single=list=>list.length===1?list[0]:null;
@@ -17,7 +22,7 @@ function plain(value){
 }
 export function playerMarketIndexUrl(game){
   if(!Number.isFinite(Date.parse(game?.start))||!game?.home?.id||!game?.away?.id||game.home.id===game.away.id)return null;
-  const away=teamSlug(game.away.name),home=teamSlug(game.home.name);
+  const away=lineSmartTeamSlug(game.away.name),home=lineSmartTeamSlug(game.home.name);
   if(!away||!home||away===home)return null;
   const d=Object.fromEntries(newYork.formatToParts(new Date(game.start)).map(t=>[t.type,t.value]));
   return origin+'/nba/games/'+away+'-at-'+home+'-'+d.year+'-'+d.month+'-'+d.day+'/';
@@ -50,7 +55,7 @@ export function parsePlayerMarketIndex(html,game,observedAt){
   const page=single(pages),teams=page?.about;
   if(page?.url!==source||Date.parse(String(page.temporalCoverage).split('/')[0])!==tip||!Array.isArray(teams)||teams.length!==2||
       !teams.every((t,i)=>t?.['@type']==='SportsTeam'&&t.sport==='Basketball'&&
-        teamSlug(t.name)===teamSlug(game[i===0?'away':'home'].name)))return result;
+        lineSmartTeamSlug(t.name)===lineSmartTeamSlug(game[i===0?'away':'home'].name)))return result;
   const section=single([...html.matchAll(/<section\b(?=[^>]*\bid="props-s")[^>]*>([\s\S]*?)<\/section>/gi)])?.[1];
   if(!section)return result;
   const table=single([...section.matchAll(/<table\b(?=[^>]*class="[^"]*\bsx-props\b)[^>]*>([\s\S]*?)<\/table>/gi)])?.[1];

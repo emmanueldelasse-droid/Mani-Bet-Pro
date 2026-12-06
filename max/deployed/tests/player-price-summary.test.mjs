@@ -24,7 +24,7 @@ function fixture(){
   raw.prepare('INSERT INTO published_forecasts VALUES(1,?,?,?,?)').run(at,tip,'401999999','{}');
   raw.prepare('INSERT INTO published_forecast_heads VALUES(?,1)').run('401999999');
   for(const [id,side,book] of [[11,'OVER','DraftKings'],[12,'UNDER','DraftKings'],[13,'OVER','Winamax'],[14,'UNDER','Winamax']]){
-    raw.prepare('INSERT INTO odds_study_quotes VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,at,at,1.9,side,JSON.stringify({source_url:'https://example.test/'}),book,'401999999','7','PLAYER_POINTS_OT','price-group');
+    raw.prepare('INSERT INTO odds_study_quotes VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,at,at,1.9,side,JSON.stringify({source:'MACFLY',source_url:'https://example.test/'}),book,'401999999','7','PLAYER_POINTS_OT','price-group');
   }
   const store={prepare(sql){return {bind(...args){return {all(){return {results:raw.prepare(sql).all(...args)};}};}};},
     batch(statements){return statements.map(s=>s.all());}};
@@ -102,4 +102,36 @@ test('la couverture conserve un match sans fenêtre, les joueurs sans prix et la
   const [unopened,closed]=coverage.games;
   assert.equal(unopened.window_status,null);
   assert.deepEqual([closed.tracked_profiles,closed.observed_profiles,closed.outside_index,closed.linesmart_compared,closed.winamax_compared],[3,1,1,1,1]);
+});
+
+test('older LineSmart decisions remain visible, without affecting certified returns or review dates',async()=>{
+  const {store,raw,add,settle}=fixture();
+  const write=raw.prepare("UPDATE odds_study_quotes SET payload=? WHERE id=?");
+  const old=JSON.stringify({source:'LineSmart',source_url:'https://linesmart.app/nba/props/joueur/'});
+  write.run(old,11);write.run(old,12);
+  add(1,'DraftKings',true,false);settle('current',1,1,'WON',.9);
+  add(2,'Winamax',false,true);settle('variant',2,2,'WON',.9);
+  let [w,d]=(await playerPriceSummary(store)).bookmakers;
+  assert.equal(d.opportunities,1);assert.equal(d.verified_pretip,1);
+  assert.equal(d.current.selections,1);assert.equal(d.current.roi,null);
+  assert.equal(d.market_unverified,1);assert.equal(d.market_verified.opportunities,0);
+  assert.equal(d.market_verified.current.roi,null);assert.equal(d.market_verified.completed_dates,0);
+  assert.equal(d.recent[0].market_evidence,'UNVERIFIED_MARKET');assert.equal(d.recent[0].pre_tip_verified,true);
+  assert.equal(w.market_verified.variant.roi,.9);assert.equal(w.recent[0].market_evidence,'DIRECT_REPORTED_MARKET');
+  const label={source:'LineSmart',market_parser_version:'linesmart-player-points-section-v2',market_card_label:'Points',market_card_line:12.5};
+  // Separate original receipts for a new decision. Its evidence never changes the legacy pair.
+  const clone=raw.prepare('INSERT INTO odds_study_quotes SELECT ?,observed_at,received_at,decimal_odds,side,?,bookmaker,match_id,subject,market,group_key FROM odds_study_quotes WHERE id=?');
+  clone.run(21,JSON.stringify(label),11);clone.run(22,JSON.stringify(label),12);
+  add(3,'DraftKings',true,true);
+  raw.exec("UPDATE odds_study_decisions SET payload=json_set(payload,'$.player_price_variant.over_quote_id',21,'$.player_price_variant.under_quote_id',22) WHERE id=3");
+  settle('current',3,3,'LOST',-1);settle('variant',3,4,'WON',.9);
+  d=(await playerPriceSummary(store)).bookmakers[1];
+  assert.deepEqual([d.opportunities,d.verified_pretip,d.market_verified.opportunities,d.market_unverified],[2,2,1,1]);
+  assert.equal(d.current.roi,null);assert.equal(d.paired_delta_units,null);
+  assert.deepEqual([d.market_verified.current.roi,d.market_verified.variant.roi,d.market_verified.paired_delta_units],[-1,.9,1.9]);
+  assert.equal(d.market_verified.completed_dates,1);assert.equal(d.recent[0].market_card_line,12.5);
+  assert.equal(d.recent[0].market_evidence,'LINESMART_POINTS_CARD');
+  write.run(JSON.stringify({...label,market_card_label:'Rebounds'}),22);
+  d=(await playerPriceSummary(store)).bookmakers[1];
+  assert.equal(d.market_verified.opportunities,0);assert.equal(d.market_unverified,2);
 });

@@ -1,4 +1,5 @@
 // One unit is simulated independently for each named sportsbook. No orders are transmitted.
+import {PLAYER_POINTS_PARSER_VERSION} from './player-odds.mjs';
 import {directPage,directDnpTerms} from './observed-odds.mjs';
 import {readPublishedForecast} from './published-forecasts.mjs';
 import {PLAYER_PRICE_PROTOCOL,pricePlayerPoints} from './player-price-model.mjs';
@@ -68,6 +69,14 @@ function sealed(q,game){
     early_exit_rule:q.market==='PLAYER_POINTS_OT' && book==='DraftKings'?'DK_NBA_FIRST_HALF_INJURY':null,
     dnp_rule:q.dnp_rule==='VOID' && directDnpTerms(q.bookmaker,q.rules_source_url)?'VOID':null,
     quoted_team_id:q.team_id==null?null:String(q.team_id),group_key:JSON.stringify([q.source,q.source_url,book,q.provider_id??null,q.group_key??null,quotedLine])};
+  // Keep the proof on the immutable original quotes. Omit these keys entirely
+  // on older queued observations so their byte-identical receipts still replay.
+  if(q.source==='LineSmart' && q.market==='PLAYER_POINTS_OT' &&
+     q.market_parser_version===PLAYER_POINTS_PARSER_VERSION && q.market_card_label==='Points'){
+    parsed.market_parser_version=q.market_parser_version;
+    parsed.market_card_label=q.market_card_label;
+    parsed.market_card_line=finite(q.market_card_line)?q.market_card_line:null;
+  }
   return parsed;
 }
 function projected(game,market,playerId,at){
@@ -500,7 +509,11 @@ export async function oddsStudySummary(db,matchId=null,filters={}){
     store.prepare('SELECT frozen_at AS activated_at FROM odds_study_protocols WHERE rule_id=?').bind(ruleId),
     store.prepare(`SELECT count(DISTINCT match_id) n FROM published_forecasts
       WHERE published_at>=(SELECT frozen_at FROM odds_study_protocols WHERE rule_id=?) ${matchId?'AND match_id=?':''}`).bind(ruleId,...(matchId?[matchId]:[])),
-    sql('SELECT count(*) n,count(DISTINCT d.match_id) games FROM odds_study_quotes d WHERE '+scope.where),
+    sql(`SELECT count(*) n,count(DISTINCT d.match_id) games,
+      count(CASE WHEN market='PLAYER_POINTS_OT' AND json_extract(payload,'$.source')='LineSmart'
+        AND (json_extract(payload,'$.market_card_label') IS NOT 'Points' OR json_extract(payload,'$.market_parser_version') IS NULL)
+        THEN 1 END) unverified_player_market_quotes
+      FROM odds_study_quotes d WHERE ${scope.where}`),
     store.prepare('SELECT DISTINCT d.bookmaker,d.market FROM odds_study_quotes d WHERE '+catalog.where).bind(...catalog.args),
     sql(`SELECT count(*) decisions,count(DISTINCT CASE WHEN json_extract(d.payload,'$.reason')
         NOT IN ('CONFLICTING_OFFERS','PLAYER_TEAM_MISMATCH') THEN d.match_id END) priced_games,
@@ -527,11 +540,12 @@ export async function oddsStudySummary(db,matchId=null,filters={}){
   ]);
   const byBand=new Map(stats.results.map(row=>[row.bucket,row]));
   const summaries=bands.map(({id,label})=>({id,label,...performance(byBand.get(id))}));
-  const best=summaries.every(b=>b.interval_95 && !b.pending && !b.unsettleable)
+  const best=!qmeta.unverified_player_market_quotes&&summaries.every(b=>b.interval_95 && !b.pending && !b.unsettleable)
     ?summaries.find(b=>summaries.every(x=>x===b||b.interval_95[0]>x.interval_95[1])):null;
   const compared_with_market=baseline.results.map(r=>({...r,max_accuracy:round(r.max_correct/r.games),favorite_accuracy:round(r.favorite_correct/r.games)}));
   const {unpriced_projections,coverage}=coverageFor(latest,quote_rows,filters);
   return {rule:{...ODDS_RULE,activated_at:rule.results[0]?.activated_at??null},simulation_only:true,coverage,unpriced_projections,compared_with_market,
+    unverified_player_market_quotes:qmeta.unverified_player_market_quotes,
     analyzed_games:analysis.results[0].n,priced_games:meta.priced_games,observed_games:qmeta.games,observations:qmeta.n,decisions:meta.decisions,
     recent_limit:specific?null:historyPageSize,...performance(byBand.get('all')),bands:summaries,best_band:best?.id??null,
     bookmakers:[...new Set(options.results.map(r=>r.bookmaker))].sort(),markets:[...new Set(options.results.map(r=>r.market))].sort(),

@@ -1154,6 +1154,7 @@ function priceDecisionRow(row){
  return '<li><b>'+esc(row.player_name??row.player_id)+'</b> · ligne '+numberFr(v.line,2)+
   '<p>Actuel · '+choice(row.current_pick,row.current_side,row.current_reason)+'<br>Variante · '+choice(v.selected,v.side,v.reason)+'</p>'+pricing+
   '<p>Prix observés · plus '+numberFr(row.over_odds,3)+' / moins '+numberFr(row.under_odds,3)+'</p>'+
+  '<p>'+({LINESMART_POINTS_CARD:'Marché Points confirmé dans la carte LineSmart',DIRECT_REPORTED_MARKET:'Marché Points identifié sur la fiche du bookmaker'}[row.market_evidence]??'Marché Points non revérifiable · hors bilan financier')+'</p>'+
   '<p>Prix relevé le '+forecastTime(row.observed_at)+'<br>Édition publiée le '+forecastTime(row.published_at)+
   (v.training?.latest_available_at?'<br>Dernier résultat utilisé par la variante '+forecastTime(v.training.latest_available_at):'')+'</p>'+
   '<p>'+esc(row.pre_tip_verified?'Enregistrement avant match vérifié':'Chronologie non vérifiée')+'<br>Décision '+forecastTime(row.decided_at)+
@@ -1170,21 +1171,24 @@ function priceBookPanel(b){
  const title='<h3>'+esc(b.bookmaker)+'</h3>'+audit;
  const excluded=b.exclusions?.length?'<details><summary>Relevés exclus de la comparaison</summary><ul>'+b.exclusions.map(x=>'<li>'+priceReason(x.reason)+' ('+numberFr(x.count,0)+')</li>').join('')+'</ul></details>':'';
  if(!b.opportunities)return '<section class="price-book">'+title+'<p>Aucune paire de décisions sur une ligne de points joueurs de '+esc(b.bookmaker)+' depuis le lancement. Rendement indisponible.</p>'+excluded+'</section>';
- const units=n=>Number.isFinite(n)?signed(n)+' u':'—',tally=n=>numberFr(n,0);
+ const cohort=b.market_verified,units=n=>Number.isFinite(n)?signed(n)+' u':'—',tally=n=>numberFr(n,0);
+ if(!cohort)return '<section class="price-book">'+title+'<p>Vérification du marché Points indisponible.</p></section>';
  const rows=[['Sélections',x=>tally(x.selections)],['Passes',x=>tally(x.passes)],['Paris réglés',x=>tally(x.settled)],
   ['Gagnés / perdus',x=>tally(x.wins)+' / '+tally(x.losses)],['Égalités / annulations',x=>tally(x.pushes)+' / '+tally(x.voids)],
   ['En attente / non évaluables',x=>tally(x.pending)+' / '+tally(x.unsettleable)],['Gain net',x=>units(x.net_units)],
   ['Rendement sur mises réglées',x=>percent(x.roi)],['Baisse maximale',x=>units(x.max_drawdown_units)],['Gain hors deux meilleures dates',x=>units(x.net_excluding_top_two_dates)]];
- if(b.current.unsettleable||b.variant.unsettleable)rows.push(['Gain si chaque issue non évaluable perd (hors paris en attente)',x=>units(x.net_if_unsettleable_lost)]);
- const reasons=[['Moteur actuel',b.current],['Variante',b.variant]].flatMap(([name,arm])=>
+ if(cohort.current.unsettleable||cohort.variant.unsettleable)rows.push(['Gain si chaque issue non évaluable perd (hors paris en attente)',x=>units(x.net_if_unsettleable_lost)]);
+ const reasons=[['Moteur actuel',cohort.current],['Variante',cohort.variant]].flatMap(([name,arm])=>
   (arm.pass_reasons??[]).map(r=>'<li>'+name+' · '+priceReason(r.reason)+' ('+tally(r.count)+')</li>')).join('');
  return '<section class="price-book">'+title+'<p>'+labCount(b.opportunities,'ligne comparée','lignes comparées')+' · '+labCount(b.games,'match','matchs')+' · '+labCount(b.dates,'date de match','dates de match')+' (UTC).</p><p>Décisions vérifiées avant l’entre-deux · '+tally(b.verified_pretip)+' / '+tally(b.opportunities)+'.'+
   (b.verified_pretip<b.opportunities?' Chronologie à contrôler pour '+labCount(b.opportunities-b.verified_pretip,'ligne','lignes')+'.':'')+'</p>'+
+  '<p><b>Bilan financier sur '+labCount(cohort.opportunities,'ligne avec marché Points confirmé','lignes avec marché Points confirmé')+'.</b></p>'+
+  (b.market_unverified?'<p>'+labCount(b.market_unverified,'ancienne ligne conservée hors du bilan','anciennes lignes conservées hors du bilan')+' · le libellé du marché ne peut plus être revérifié.</p>':'')+
   '<table class="price-table"><thead><tr><th scope="col">Indicateur</th><th scope="col">Actuel</th><th scope="col">Variante</th></tr></thead><tbody>'+
-  rows.map(([label,format])=>'<tr><th scope="row">'+label+'</th><td>'+format(b.current)+'</td><td>'+format(b.variant)+'</td></tr>').join('')+'</tbody></table>'+
-  (b.completed_pairs?'<p>Gain supplémentaire de la variante sur '+labCount(b.completed_pairs,'ligne entièrement réglée','lignes entièrement réglées')+' avec une sélection · <b>'+units(b.paired_delta_units)+'</b>.</p>':
+  rows.map(([label,format])=>'<tr><th scope="row">'+label+'</th><td>'+format(cohort.current)+'</td><td>'+format(cohort.variant)+'</td></tr>').join('')+'</tbody></table>'+
+  (cohort.completed_pairs?'<p>Gain supplémentaire de la variante sur '+labCount(cohort.completed_pairs,'ligne entièrement réglée','lignes entièrement réglées')+' avec une sélection · <b>'+units(cohort.paired_delta_units)+'</b>.</p>':
    '<p>Différence de gain en attente de lignes entièrement réglées.</p>')+
-  '<p class="tiny">Journées entièrement réglées · '+tally(b.completed_dates)+' (première revue à 30). Journées partiellement réglées · '+tally(b.partially_completed_dates??0)+'.</p>'+excluded+
+  '<p class="tiny">Journées entièrement réglées · '+tally(cohort.completed_dates)+' (première revue à 30). Journées partiellement réglées · '+tally(cohort.partially_completed_dates??0)+'.</p>'+excluded+
   (reasons?'<details><summary>Motifs des passes</summary><ul>'+reasons+'</ul></details>':'')+
   (b.recent?.length?'<details><summary>Dernières décisions avant match</summary><ul>'+b.recent.map(priceDecisionRow).join('')+'</ul></details>':'')+'</section>';
 }
@@ -1246,7 +1250,8 @@ function oddsPanel(d,{compact=false,book='',market=''}={}){
  if(compact)return players+scan+(quotes.length||rows.length?'<p>Relevés pour l’ensemble du match. Chaque décision renvoie à son édition d’avant-match.</p>'+ledger+logs:'<p>Rendement non évaluable · aucune cote exploitable enregistrée pour ce match.</p>')+unpriced+'<a href="#simulation-cotes">Bilan des cotes par tranche</a>';
  const bands=Array.isArray(d.bands)?d.bands:[];
  const recentSources=lastSourceChecks(d.source_checks);
- return filter+'<p>Simulation · '+count(d.analyzed_games)+' matchs analysés · '+count(d.priced_games)+' avec cote exploitable.</p>'+
+ const quality=d.unverified_player_market_quotes?'<p>'+labCount(d.unverified_player_market_quotes,'ancien prix de joueur sans preuve du libellé Points','anciens prix de joueurs sans preuve du libellé Points')+' dans cet historique. Le bilan financier vérifié des points joueurs est disponible dans le comparatif des deux moteurs.</p>':'';
+ return filter+quality+'<p>Simulation · '+count(d.analyzed_games)+' matchs analysés · '+count(d.priced_games)+' avec cote exploitable.</p>'+
   recentSources+(rule.description?'<p>'+esc(rule.description)+'</p>':'')+(Number.isFinite(rule.stake_units)?'<p>Mise virtuelle fixe · '+numberFr(rule.stake_units)+' unité par sélection.</p>':'')+tally(d)+
   (d.settled_units>0?'<p><b>'+signed(d.net_units)+' unités cumulées</b> · rendement des mises réglées '+roi(d.roi)+'<br>Rendement sur toutes les unités engagées '+roi(d.roi_on_staked)+
    ' · baisse cumulée maximale '+numberFr(d.max_drawdown_units)+' unités.</p>':'<p>Rendement non évaluable · aucune mise réglée.</p>')+

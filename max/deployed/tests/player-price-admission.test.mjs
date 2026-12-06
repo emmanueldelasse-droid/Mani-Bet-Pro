@@ -90,3 +90,20 @@ test('invalid player lines and discrepant teams cannot contribute an unmatched r
   const d=payload(await seal(db,e,split));
   assert.equal(d.selected,false);assert.equal(d.player_price_exclusion.reason,'PLAYER_TEAM_MISMATCH');
 });
+
+test('LineSmart quotes retain the observed market section without replacing the bookmaker line or inventing evidence on replay',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:tip-5*h});
+  const db=d1(),c=card(20),e=await savePublishedForecast(db,c,iso(Date.now()),c);
+  const prices=pair(c).map(q=>({...q,source:'LineSmart',source_url:'https://linesmart.app/nba/props/joueur/',provider_updated_at:q.observed_at,
+    market_parser_version:'linesmart-player-points-section-v2',market_card_label:'Points',market_card_line:20.5}));
+  const r=await seal(db,e,prices);
+  const original=JSON.parse(db.prepare('SELECT payload FROM odds_study_quotes WHERE id=?').bind(r.receipt.quotes[0].quote_id).first('payload'));
+  assert.equal(original.market_parser_version,'linesmart-player-points-section-v2');
+  assert.equal(original.market_card_label,'Points');assert.equal(original.market_card_line,20.5);
+  assert.equal(original.line,18.5);assert.equal(payload(r).player_price_variant.line,18.5);
+  t.mock.timers.setTime(Date.now()+1000);
+  const old=prices.map(({market_parser_version,market_card_label,market_card_line,...q})=>({...q,observed_at:iso(Date.now())}));
+  const replay=await seal(db,e,old);
+  const source=JSON.parse(db.prepare('SELECT payload FROM odds_study_quotes WHERE id=?').bind(replay.receipt.quotes[0].quote_id).first('payload'));
+  assert.equal(Object.hasOwn(source,'market_parser_version'),false);
+});

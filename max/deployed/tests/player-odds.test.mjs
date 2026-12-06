@@ -57,3 +57,44 @@ test('a stale provider timestamp and an absent book leave different evidence and
     assert.deepEqual(read.quotes,[]);
   }
 });
+
+test('a Clippers player profile must link to the same canonical game and name the correct club and time',()=>{
+  const doc=html.replaceAll('san-antonio-spurs','la-clippers').replaceAll('San Antonio Spurs','LA Clippers');
+  for(const name of ['Los Angeles Clippers','LA Clippers']){
+    const match={...game,away:{...game.away,name}};
+    const qs=parsePlayerPointQuotes(doc,match,player,at);
+    assert.equal(qs.length,2);
+    assert.match(qs[0].event_url,/\/la-clippers-at-sacramento-kings-/);
+    for(const bad of [
+      doc.replaceAll('la-clippers-at','los-angeles-lakers-at'),
+      doc.replace('LA Clippers','Los Angeles Lakers'),
+      doc.replace('10:00 PM ET','9:00 PM ET')
+    ])assert.deepEqual(parsePlayerPointQuotes(bad,match,player,at),[]);
+  }
+});
+
+test('a hot points row is supported and a neighbouring rebounds or detached price table is never used for points',()=>{
+  const table=html.match(/<table\b[\s\S]*?<\/table>/)[0];
+  const hotPoints=html.replace('class="pp-row sx-prop"','class="pp-row sx-prop hot"');
+  const sourceProof=parsePlayerPointQuotes(hotPoints.replace('O/U 29.5','O/U 30.5'),game,player,at);
+  assert.equal(sourceProof.length,2);
+  assert.ok(sourceProof.every(q=>q.market_parser_version==='linesmart-player-points-section-v2'&&
+    q.market_card_label==='Points'&&q.market_card_line===30.5&&q.line===29.5));
+  const empty=html.replace(table,'');
+  const unrelated=html.slice(html.indexOf('<div class="pp-row'),html.indexOf('<p>Lines from'))
+    .replace('pp-row sx-prop','pp-row sx-prop hot').replace('<b>Points</b>','<b>Rebounds</b>').replaceAll('29.5','6.5');
+  for(const other of [unrelated,table]){
+    assert.deepEqual(parsePlayerPointQuotes(empty.replace('<p>Lines from',other+'<p>Lines from'),game,player,at),[]);
+  }
+});
+
+test('two price tables in the same points card are ambiguous; a separate history table does not hide a single offer',()=>{
+  const table=html.match(/<table\b[\s\S]*?<\/table>/)[0];
+  const history='<table><thead><tr><th>Game</th><th>Points</th></tr></thead><tbody><tr><td>MIN</td><td>9</td></tr></tbody></table>';
+  for(const other of [table,table.replaceAll('29.5','14.5')]){
+    assert.deepEqual(parsePlayerPointQuotes(html.replace(table,table+other),game,player,at),[]);
+  }
+  for(const mix of [history+table,table+history]){
+    assert.deepEqual(parsePlayerPointQuotes(html.replace(table,mix),game,player,at).map(q=>q.line),[29.5,29.5]);
+  }
+});
