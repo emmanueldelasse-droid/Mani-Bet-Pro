@@ -86,6 +86,7 @@ body{font-size:16px}.btn,.go,.filter,.tab{min-height:44px}.tabs{gap:8px;overflow
 #forecast-date{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}#forecast-date input,#forecast-date button,#forecast-content button{font:inherit;min-height:44px}
 .forecast-list{padding:0;list-style:none}.forecast-list li{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px 12px;border-top:1px solid var(--line);padding:5px 0}.forecast-list a:first-child{display:flex;flex-direction:column;align-items:start;justify-content:center}.forecast-list small{color:var(--muted)}
 #forecast-odds{display:flex;gap:8px;align-items:end;flex-wrap:wrap}#forecast-odds label{display:grid;font-size:14px;max-width:100%;gap:4px}#forecast-odds select{min-height:44px;width:100%;max-width:290px}
+.price-book{border-top:1px solid var(--line);margin:14px 0;padding-top:6px}.price-book h3{margin:8px 0}.price-book p{margin:6px 0}.price-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}.price-table td,.price-table th{text-align:right;border-bottom:1px solid var(--line);padding:6px}.price-table th:first-child{text-align:left}.price-table tbody th{font-weight:500}.price-book li{margin:6px 0}
 </style></head>
 <body><div class="shell">
 <header class="top"><div class="brand"><div class="mark">M</div><div><b>ManiBetProMax</b><small>NBA INTELLIGENCE</small></div></div><button class="btn" id="refresh">Actualiser</button></header>
@@ -931,6 +932,7 @@ function forecastRoute(hash){
  if(m&&((m[2]==='edition'&&m[3])||m[2]==='retour'||(m[2]==='previsions'&&!m[3])))return {view:m[2],id:m[1],edition:m[3]??null};
  m=/^#archives-nba(?:-(\d{4}-\d{2}-\d{2}))?$/.exec(hash);
  if(m)return {view:'date',day:m[1]??parisDay(Date.now())};
+ if(hash==='#points-joueurs-cotes')return {view:'player-price'};
  if(hash==='#simulation-cotes'||hash.startsWith('#simulation-cotes?')){
   const filters=new URLSearchParams(hash.split('?')[1]??'');
   return {view:'odds',book:filters.get('bookmaker')??'',market:filters.get('market')??'',query:filters.toString()};
@@ -1051,7 +1053,8 @@ function renderForecastPage(){
  if(!forecastPage?.data)return;
  const {route:r,data,learning,odds}=forecastPage;
  const body=r.view==='date'?dateView(r,data):r.view==='previsions'?editionList(r,data):r.view==='edition'?editionView(r,data):
-  r.view==='odds'?'<h1>Simulation aux cotes observées</h1>'+oddsPanel(data,r):
+  r.view==='player-price'?'<h1>Points joueurs à la bonne cote</h1>'+playerPricePanel(data)+'<a href="#simulation-cotes">Toutes les simulations</a>':
+  r.view==='odds'?'<h1>Simulation aux cotes observées</h1><a href="#points-joueurs-cotes">Points joueurs à la bonne cote · comparer les deux moteurs</a>'+oddsPanel(data,r):
   r.view==='learning'?'<h1>Agent d’analyse Max</h1>'+learningPanel(data):matchReview(r,data)+'<section><h2>Intérêt à la cote observée</h2>'+oddsPanel(odds,{compact:true})+'</section><section><h2>Agent d’analyse Max</h2>'+learningPanel(learning)+'<a href="#analyse-max">Tous les enseignements</a></section>';
  $('forecast-content').innerHTML=body;
 }
@@ -1069,7 +1072,7 @@ function showForecastPage(force=false){
  const old=forecastPage;
  const request={hash:location.hash,at:Date.now(),route:r};forecastPage=request;
  if(old?.hash!==request.hash)publicationTab='resume';
- const url=r.view==='odds'?'/api/odds-study'+(r.query?'?'+r.query:''):r.view==='learning'?'/api/learning':r.view==='date'?'/api/forecast-archive?date='+encodeURIComponent(r.day):'/api/game?id='+r.id+(r.edition?'&publication='+r.edition:'');
+ const url=r.view==='player-price'?'/api/player-price-study':r.view==='odds'?'/api/odds-study'+(r.query?'?'+r.query:''):r.view==='learning'?'/api/learning':r.view==='date'?'/api/forecast-archive?date='+encodeURIComponent(r.day):'/api/game?id='+r.id+(r.edition?'&publication='+r.edition:'');
  const keep=()=>forecastPage===request&&location.hash===request.hash;
  $('forecast-content').textContent='Chargement…';
  const related=path=>r.view==='retour'?forecastJson(path+'?match_id='+r.id).catch(()=>null):null;
@@ -1136,6 +1139,57 @@ function lastSourceChecks(checks){
   return '<p class="tiny">Dernière tentative sur '+esc(s.source)+' · '+clock+' · '+numberFr(s.games_checked,0)+' matchs ciblés. '+reason+'.</p>';
  }).join('');
 }
+const priceReasons={BELOW_MIN_RETURN:'Cote offerte sous le minimum',INSUFFICIENT_HISTORY:'Historique comparable insuffisant',
+  BELOW_THRESHOLD:'Écart de points sous le seuil',NO_DIRECTION:'Projection égale à la ligne',NO_UNIQUE_SIDE:'Deux côtés équivalents',
+  CONFLICTING_OFFERS:'Prix contradictoires',PLAYER_TEAM_MISMATCH:'Équipe du joueur différente',FORECAST_UNAVAILABLE:'Projection indisponible',
+  HISTORY_UNAVAILABLE:'Historique momentanément indisponible',PROTOCOL_VERSION_MISMATCH:'Paramètres du test différents',INVALID_INPUT:'Données de prix ou projection incomplètes',SELECTED:'Retenu'};
+function priceReason(reason){return esc(priceReasons[reason]??reason??'Motif indisponible');}
+function priceDecisionRow(row){
+ const v=row.variant,side=s=>({OVER:'Plus',UNDER:'Moins'}[s]??'');
+ const choice=(selected,s,reason)=>selected?'Joue '+side(s):'Passe · '+priceReason(reason);
+ const prob=v.side==='OVER'?v.probabilities?.over:v.side==='UNDER'?v.probabilities?.under:null;
+ const pricing=Number.isFinite(v.minimum_decimal_odds)?'<p>'+side(v.side)+' · cote minimum '+numberFr(v.minimum_decimal_odds,3)+
+  ' · offerte '+numberFr(v.decimal_odds,3)+' · probabilité estimée de gain si le joueur participe '+percent(prob)+
+  (v.probabilities?.push>0?' · égalité remboursée '+percent(v.probabilities.push):'')+'</p>':'';
+ return '<li><b>'+esc(row.player_name??row.player_id)+'</b> · ligne '+numberFr(v.line,2)+
+  '<p>Actuel · '+choice(row.current_pick,row.current_side,row.current_reason)+'<br>Variante · '+choice(v.selected,v.side,v.reason)+'</p>'+pricing+
+  '<p>Prix observés · plus '+numberFr(row.over_odds,3)+' / moins '+numberFr(row.under_odds,3)+'</p>'+
+  '<p>Prix relevé le '+forecastTime(row.observed_at)+'<br>Édition publiée le '+forecastTime(row.published_at)+
+  (v.training?.latest_available_at?'<br>Dernier résultat utilisé par la variante '+forecastTime(v.training.latest_available_at):'')+'</p>'+
+  '<p>'+esc(row.pre_tip_verified?'Enregistrement avant match vérifié':'Chronologie non vérifiée')+'<br>Décision '+forecastTime(row.decided_at)+
+  '<br>Entre-deux '+forecastTime(row.tip)+'</p>'+
+  (/^\d{5,15}$/.test(String(row.match_id))&&Number.isSafeInteger(row.edition_id)?'<a href="#match-'+row.match_id+'-edition-'+row.edition_id+'">Prévision figée nº '+row.edition_id+'</a>':'')+
+  (row.source_url?' '+sourceLink(row.source_url,'Source du prix'):'')+'</li>';
+}
+function priceBookPanel(b){
+ const title='<h3>'+esc(b.bookmaker)+'</h3>';
+ const excluded=b.exclusions?.length?'<details><summary>Relevés exclus de la comparaison</summary><ul>'+b.exclusions.map(x=>'<li>'+priceReason(x.reason)+' ('+numberFr(x.count,0)+')</li>').join('')+'</ul></details>':'';
+ if(!b.opportunities)return '<section class="price-book">'+title+'<p>Aucune paire de décisions sur une ligne de points joueurs de '+esc(b.bookmaker)+' depuis le lancement. Rendement indisponible.</p>'+excluded+'</section>';
+ const units=n=>Number.isFinite(n)?signed(n)+' u':'—',tally=n=>numberFr(n,0);
+ const rows=[['Sélections',x=>tally(x.selections)],['Passes',x=>tally(x.passes)],['Paris réglés',x=>tally(x.settled)],
+  ['Gagnés / perdus',x=>tally(x.wins)+' / '+tally(x.losses)],['Égalités / annulations',x=>tally(x.pushes)+' / '+tally(x.voids)],
+  ['En attente / non évaluables',x=>tally(x.pending)+' / '+tally(x.unsettleable)],['Gain net',x=>units(x.net_units)],
+  ['Rendement sur mises réglées',x=>percent(x.roi)],['Baisse maximale',x=>units(x.max_drawdown_units)],['Gain hors deux meilleures dates',x=>units(x.net_excluding_top_two_dates)]];
+ const reasons=[['Moteur actuel',b.current],['Variante',b.variant]].flatMap(([name,arm])=>
+  (arm.pass_reasons??[]).map(r=>'<li>'+name+' · '+priceReason(r.reason)+' ('+tally(r.count)+')</li>')).join('');
+ return '<section class="price-book">'+title+'<p>'+labCount(b.opportunities,'ligne comparée','lignes comparées')+' · '+labCount(b.games,'match','matchs')+' · '+labCount(b.dates,'date de match','dates de match')+' (UTC).</p><p>Décisions vérifiées avant l’entre-deux · '+tally(b.verified_pretip)+' / '+tally(b.opportunities)+'.'+
+  (b.verified_pretip<b.opportunities?' Chronologie à contrôler pour '+labCount(b.opportunities-b.verified_pretip,'ligne','lignes')+'.':'')+'</p>'+
+  '<table class="price-table"><thead><tr><th scope="col">Indicateur</th><th scope="col">Actuel</th><th scope="col">Variante</th></tr></thead><tbody>'+
+  rows.map(([label,format])=>'<tr><th scope="row">'+label+'</th><td>'+format(b.current)+'</td><td>'+format(b.variant)+'</td></tr>').join('')+'</tbody></table>'+
+  (b.completed_pairs?'<p>Gain supplémentaire de la variante sur '+labCount(b.completed_pairs,'ligne entièrement réglée','lignes entièrement réglées')+' avec une sélection · <b>'+units(b.paired_delta_units)+'</b>.</p>':
+   '<p>Différence de gain en attente de lignes entièrement réglées.</p>')+
+  '<p class="tiny">Dates avec une sélection comparable réglée · '+tally(b.completed_dates)+' (première revue à 30).</p>'+excluded+
+  (reasons?'<details><summary>Motifs des passes</summary><ul>'+reasons+'</ul></details>':'')+
+  (b.recent?.length?'<details><summary>Dernières décisions avant match</summary><ul>'+b.recent.map(priceDecisionRow).join('')+'</ul></details>':'')+'</section>';
+}
+function playerPricePanel(data){
+ if(!data)return '<p>Le registre des points joueurs est momentanément indisponible.</p>';
+ return '<p>Le moteur actuel et la variante examinent la même ligne, la même prévision et les deux prix du même bookmaker. Chaque sélection engage une unité virtuelle.</p>'+
+  (Number.isFinite(data.min_expected_return)?'<p>La variante simule un pari quand son rendement estimé atteint '+percent(data.min_expected_return)+' au prix relevé, si l’historique comparable est suffisant.</p>':'')+
+  (data.activated_at?'<p class="tiny">Début de la comparaison · '+forecastTime(data.activated_at)+'</p>':'<p>Activation en attente.</p>')+
+  data.bookmakers.map(priceBookPanel).join('');
+}
+
 function oddsPanel(d,{compact=false,book='',market=''}={}){
  if(!d)return '<p>Simulation des cotes momentanément indisponible.</p>';
  const quotes=Array.isArray(d.quote_rows)?d.quote_rows:[],rows=d.decision_rows??[],count=n=>numberFr(n,0);

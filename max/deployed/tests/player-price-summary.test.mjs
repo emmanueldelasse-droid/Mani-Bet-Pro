@@ -1,0 +1,78 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {playerPriceSummary} from '../player-price-summary.mjs';
+import {PLAYER_PRICE_PROTOCOL} from '../player-price-model.mjs';
+
+const version=PLAYER_PRICE_PROTOCOL.id,day='2030-12-01T',at=day+'12:00:00.000Z',tip=day+'18:00:00.000Z';
+function fixture(){
+  const raw=new DatabaseSync(':memory:');
+  raw.exec(`CREATE TABLE player_price_protocol(id TEXT,activated_at TEXT);
+    CREATE TABLE odds_study_decisions(id INTEGER,bookmaker TEXT,match_id TEXT,edition_id INT,
+      decided_at TEXT,payload TEXT,market TEXT);
+    CREATE TABLE published_forecasts(id INT,published_at TEXT,tip TEXT,match_id TEXT);
+    CREATE TABLE odds_study_quotes(id INT,observed_at TEXT,received_at TEXT,decimal_odds REAL,side TEXT,payload TEXT,bookmaker TEXT,match_id TEXT,subject TEXT,market TEXT,group_key TEXT);
+    CREATE TABLE odds_study_settlements(id INTEGER,decision_id INT,settled_at TEXT,observed_at TEXT,status TEXT,net_units REAL);
+    CREATE TABLE player_price_settlements(id INTEGER,decision_id INT,settled_at TEXT,observed_at TEXT,status TEXT,net_units REAL);`);
+  raw.prepare('INSERT INTO player_price_protocol VALUES(?,?)').run(version,at);
+  raw.prepare('INSERT INTO published_forecasts VALUES(1,?,?,?)').run(at,tip,'401999999');
+  for(const [id,side,book] of [[11,'OVER','DraftKings'],[12,'UNDER','DraftKings'],[13,'OVER','Winamax'],[14,'UNDER','Winamax']]){
+    raw.prepare('INSERT INTO odds_study_quotes VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,at,at,1.9,side,JSON.stringify({source_url:'https://example.test/'}),book,'401999999','7','PLAYER_POINTS_OT','price-group');
+  }
+  const store={prepare(sql){return {bind(...args){return {all(){return {results:raw.prepare(sql).all(...args)};}};}};},
+    batch(statements){return statements.map(s=>s.all());}};
+  function add(id,book,c,v,model=version){
+    const value={tip,player_id:'7',player_name:'<Joueur>',selected:c,side:'OVER',reason:c?'SELECTED':'BELOW_THRESHOLD'};
+    if(model)value.player_price_variant={model_version:model,selected:v,side:'UNDER',reason:v?'SELECTED':'BELOW_MIN_RETURN',
+      over_quote_id:book==='Winamax'?13:11,under_quote_id:book==='Winamax'?14:12,information_at:at,minimum_decimal_odds:1.75,decimal_odds:1.9,line:10.5,probabilities:{over:.45,under:.55,push:0}};
+    raw.prepare('INSERT INTO odds_study_decisions VALUES(?,?,?,?,?,?,?)').run(id,book,'401999999',1,at,JSON.stringify(value),'PLAYER_POINTS_OT');
+  }
+  function settle(arm,id,seq,status,net){
+    const table=arm==='current'?'odds_study_settlements':'player_price_settlements';
+    const recorded=day+'20:'+String(seq).padStart(2,'0')+':00.000Z';
+    raw.prepare('INSERT INTO '+table+' VALUES(?,?,?,?,?,?)').run(seq,id,recorded,recorded,status,net);
+  }
+  return {store,add,settle,raw};
+}
+test('cohorte appariée isolée par bookmaker, corrections tardives, un seul côté réglé et passes',async()=>{
+  const {store,add,settle,raw}=fixture();
+  add(1,'DraftKings',true,false);add(2,'DraftKings',false,true);add(3,'DraftKings',true,true);add(4,'DraftKings',false,false);
+  add(5,'Winamax',true,false);add(6,'Winamax',true,true,null);add(7,'Winamax',true,true,'ancien');
+  settle('current',1,1,'LOST',-1);settle('current',1,2,'WON',.9);
+  settle('variant',2,3,'LOST',-1);settle('current',3,4,'WON',.9);settle('current',5,5,'UNSETTLEABLE',null);
+  raw.prepare('INSERT INTO odds_study_decisions VALUES(?,?,?,?,?,?,?)').run(8,'Winamax','401999999',1,at,
+    JSON.stringify({tip,selected:false,player_price_exclusion:{model_version:version,reason:'CONFLICTING_OFFERS'}}),'PLAYER_POINTS_OT');
+  const data=await playerPriceSummary(store),[w,d]=data.bookmakers;
+  assert.equal(data.activated_at,at);
+  assert.deepEqual(w.exclusions,[{reason:'CONFLICTING_OFFERS',count:1}]);
+  assert.deepEqual([d.opportunities,d.games,d.both_selected,d.completed_pairs,d.paired_delta_units],[4,1,1,2,-1.9]);
+  assert.deepEqual([d.current.net_units,d.current.max_drawdown_units,d.current.roi,d.current.passes],[1.8,1,.9,2]);
+  assert.deepEqual([d.variant.net_units,d.variant.pending,d.variant.roi,d.variant.passes],[-1,1,-1,2]);
+  assert.equal(d.verified_pretip,4);
+  assert.equal(d.completed_dates,1);
+  assert.equal(d.current.net_excluding_top_two_dates,null);
+  assert.equal(d.recent.every(row=>row.pre_tip_verified),true);
+  assert.deepEqual(d.current.pass_reasons,[{reason:'BELOW_THRESHOLD',count:2}]);
+  assert.deepEqual([w.opportunities,w.current.unsettleable,w.current.net_units,w.completed_pairs,w.paired_delta_units],[1,1,null,0,null]);
+  raw.prepare('UPDATE odds_study_quotes SET received_at=? WHERE side=?').run(tip,'UNDER');
+  const later=await playerPriceSummary(store);
+  assert.equal(later.bookmakers[0].recent[0].pre_tip_verified,false);
+  assert.equal(later.bookmakers[1].verified_pretip,0);
+});
+test('l’écran reste lisible pour un bookmaker sans prix et échappe les noms reçus',async()=>{
+  const {store,add}=fixture();add(1,'DraftKings',true,true);
+  const data=await playerPriceSummary(store);
+  const html=readFileSync(new URL('../dashboard.html',import.meta.url),'utf8');
+  const worker=readFileSync(new URL('../worker.mjs',import.meta.url),'utf8');
+  assert.equal(JSON.parse(worker.match(/^const MAX_APP_HTML=(.*);$/m)[1]),html);
+  const js=html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('load();setInterval(load,60000);','');
+  const el={addEventListener(){}};
+  const ui=runInNewContext(js+';({forecastRoute,playerPricePanel})',{document:{getElementById:()=>el,addEventListener(){}},window:el,URL,URLSearchParams,Date,Intl});
+  assert.equal(ui.forecastRoute('#points-joueurs-cotes').view,'player-price');
+  const rendered=ui.playerPricePanel(data);
+  assert.match(rendered,/Aucune paire de décisions sur une ligne de points joueurs de Winamax/);
+  assert.match(rendered,/Actuel[\s\S]+Variante/);assert.match(rendered,/cote minimum/);assert.match(rendered,/&lt;Joueur&gt;/);
+  assert.match(rendered,/Enregistrement avant match vérifié/);assert.doesNotMatch(rendered,/<Joueur>/);
+});

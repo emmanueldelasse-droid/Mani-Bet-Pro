@@ -90,3 +90,11 @@ Base · 315 logs settled · v6.94. Voir `docs/engine/BETTING_LOGIC.md` MLB secti
 ### Tennis · alerte tournoi inconnu
 - Aujourd'hui · tournoi non listé dans `TENNIS_TOURNAMENTS` worker.js:6411 → fallback silencieux `phase=masters_1000`
 - Action · ajouter log warn explicite · TODO P3
+
+### Max · points joueurs à la bonne cote
+
+- Protocole `player-points-fair-price-v1` · la projection publiée, les deux prix et l’horodatage de décision sont communs aux deux méthodes.
+- Référence · règle existante d’écart de deux points. Variante · erreurs de points observées sur les 90 jours précédents, conditionnelles à la participation et pondérées selon la projection de points et de minutes. La cote minimale intègre les remboursements et vise un rendement théorique de 5 %.
+- Comparaison prospective · une unité virtuelle par sélection · les refus, résultats indéterminés et matchs en attente restent visibles · un bilan par bookmaker, dont Winamax.
+- Hypothèse · le filtre de prix améliore le gain net de la cohorte appariée. Premier examen à 30 dates réglées par bookmaker. Comparer les mises engagées, les gains nets, la baisse maximale et le gain hors des deux meilleures dates. Une incertitude trop grande prolonge l’observation. Toute révision de la règle reçoit une nouvelle version prospective.
+- Mesures et paramètres exacts · `max/deployed/player-price-model.mjs` · bilan et contrôles dans `/api/player-price-study`.

@@ -1,6 +1,8 @@
 // One unit is simulated independently for each named sportsbook. No orders are transmitted.
 import {directPage,directDnpTerms} from './observed-odds.mjs';
 import {readPublishedForecast} from './published-forecasts.mjs';
+import {PLAYER_PRICE_PROTOCOL,pricePlayerPoints} from './player-price-model.mjs';
+import {readPlayerPriceHistory} from './player-price-history.mjs';
 
 export const ODDS_RULE=Object.freeze({
   id:'published-sportsbook-markets-v1',stake_units:1,max_quote_age_minutes:60,window_minutes:360,min_odds:1,
@@ -83,7 +85,8 @@ function projected(game,market,playerId,at){
       .map(p=>({...p,team_id:String(game[s].id)})));
     if(matches.length!==1)return {value:null,reason:'PLAYER_PROJECTION_UNAVAILABLE'};
     const p=matches[0],value=p.predicted_points_if_active??p.points_if_active;
-    const result={value,player_name:p.name??null,team_id:p.team_id,conditional:true};
+    const result={value,player_name:p.name??null,team_id:p.team_id,conditional:true,
+      minutes:finite(p.projected_minutes_if_active)?p.projected_minutes_if_active:null};
     if(p.status==='OUT'||p.reported_status==='OUT'||p.availability==='OFFICIAL_OUT')return {...result,value:null,reason:'PLAYER_RULED_OUT'};
     return {...result,value:finite(value)&&value>=0?value:null};
   }
@@ -91,12 +94,7 @@ function projected(game,market,playerId,at){
   return {value:finite(h)&&finite(a)?(market==='TOTAL_POINTS_OT'?h+a:h-a):null};
 }
 
-function choose(game,edition,offers,at){
-  const first=offers[0],market=first.market,sides=sidesFor[market],projection=projected(game,market,first.player_id,at);
-  const base={match_id:game.id,edition_id:edition.id,tip:edition.tip,teams:{home:game.home.name,away:game.away.name},
-    home_team_id:String(game.home.id),away_team_id:String(game.away.id),bookmaker:first.bookmaker,market,
-    player_id:first.player_id,player_name:projection.player_name??null,team_id:projection.team_id??null,
-    projection:projection.value,conditional:projection.conditional??false,offered_quote_ids:offers.map(q=>q.id),selected:false,reason:null,stake_units:0};
+function resolveOffers(offers,sides){
   const groups=new Map();
   for(const quote of offers){
     const group=groups.get(quote.group_key)??[];group.push(quote);groups.set(quote.group_key,group);
@@ -105,17 +103,28 @@ function choose(game,edition,offers,at){
   for(const group of groups.values()){
     const pair=sides.map(side=>group.filter(q=>q.side===side));
     if(pair.some(p=>!p.length))continue;
-    if(pair.some(p=>p.some(q=>q.decimal_odds!==p[0].decimal_odds||q.line!==p[0].line)))return {...base,reason:'CONFLICTING_OFFERS'};
+    if(pair.some(p=>p.some(q=>q.decimal_odds!==p[0].decimal_odds||q.line!==p[0].line)))return {reason:'CONFLICTING_OFFERS'};
     complete.push(pair.map(p=>p[0]));
   }
   if(!complete.length)return null;
   // A simultaneous discrepancy freezes a skip. When identical prices are corroborated,
   // quote priority follows provenance and URL, never the size of the price.
   if(complete.some(pair=>pair.some((q,i)=>q.line!==complete[0][i].line||q.decimal_odds!==complete[0][i].decimal_odds)))
-    return {...base,reason:'CONFLICTING_OFFERS'};
+    return {reason:'CONFLICTING_OFFERS'};
   const rank={MACFLY:0,'Unibet.fr':0,ESPN:1,LineSmart:2};
   complete.sort(([a],[b])=>rank[a.source]-rank[b.source]||a.source_url.localeCompare(b.source_url));
-  const [reference,other]=complete[0];
+  return {pair:complete[0]};
+}
+
+function choose(game,edition,offers,projection,resolution){
+  if(!resolution)return null;
+  const first=offers[0],market=first.market;
+  const base={match_id:game.id,edition_id:edition.id,tip:edition.tip,teams:{home:game.home.name,away:game.away.name},
+    home_team_id:String(game.home.id),away_team_id:String(game.away.id),bookmaker:first.bookmaker,market,
+    player_id:first.player_id,player_name:projection.player_name??null,team_id:projection.team_id??null,
+    projection:projection.value,conditional:projection.conditional??false,offered_quote_ids:offers.map(q=>q.id),selected:false,reason:null,stake_units:0};
+  if(resolution.reason)return {...base,reason:resolution.reason};
+  const [reference,other]=resolution.pair;
   if(market==='PLAYER_POINTS_OT' && reference.quoted_team_id!==projection.team_id)return {...base,reason:'PLAYER_TEAM_MISMATCH'};
   if(market==='MONEYLINE_OT'){
     base.market_favorite=reference.decimal_odds===other.decimal_odds?null:reference.decimal_odds<other.decimal_odds?'HOME':'AWAY';
@@ -225,20 +234,58 @@ export async function recordQuotedDecisionsWithReceipt(db,edition,quotes,asOf=ne
   const decisionAt=at<receipt.server_at?at:receipt.server_at;
   if(Date.parse(saved.tip)-Date.parse(decisionAt)>ODDS_RULE.window_minutes*60000)return finish();
   const cutoff=new Date(Date.parse(decisionAt)-ODDS_RULE.max_quote_age_minutes*60000).toISOString();
-  const read=await store.prepare(`SELECT id,payload,received_at FROM odds_study_quotes WHERE rule_id=? AND match_id=? AND observed_at>=?
+  const read=await store.prepare(`SELECT id,edition_id,payload,received_at FROM odds_study_quotes WHERE rule_id=? AND match_id=? AND observed_at>=?
     AND observed_at<=? AND received_at<=${clock} ORDER BY observed_at DESC,id`).bind(ruleId,game.id,cutoff,decisionAt).all();
   const grouped=new Map();
   for(const row of read.results){
-    const q={...JSON.parse(row.payload),id:row.id,received_at:row.received_at};
+    const q={...JSON.parse(row.payload),id:row.id,quote_edition_id:row.edition_id,received_at:row.received_at};
     const key=JSON.stringify([q.bookmaker,q.market,q.player_id]);
     const group=grouped.get(key)??[];
     if(!group.length||group[0].observed_at===q.observed_at)group.push(q);
     grouped.set(key,group);
   }
   const writes=[];
-  for(const group of grouped.values()){
-    const d=choose(game,saved,group,decisionAt);
+  const existing=(await store.prepare('SELECT bookmaker,market,subject FROM odds_study_decisions WHERE rule_id=? AND match_id=?')
+    .bind(ruleId,game.id).all()).results;
+  const decided=new Set(existing.map(d=>JSON.stringify([d.bookmaker,d.market,d.subject||null])));
+  let protocol,history;
+  for(const [key,group] of grouped){
+    if(decided.has(key))continue;
+    const first=group[0],projection=projected(game,first.market,first.player_id,decisionAt);
+    const resolution=resolveOffers(group,sidesFor[first.market]);
+    const d=choose(game,saved,group,projection,resolution);
     if(!d)continue;
+    if(d.market==='PLAYER_POINTS_OT'){
+      if(protocol===undefined)protocol=await store.prepare('SELECT activated_at,parameters FROM player_price_protocol WHERE id=?')
+        .bind(PLAYER_PRICE_PROTOCOL.id).first();
+      // Activation and both offers must already exist. Never attach a variant to an old decision.
+      if(protocol && first.observed_at>=protocol.activated_at && decisionAt>=protocol.activated_at){
+        const [over,under]=resolution.pair??[];
+        const exclusion=resolution.reason??(d.reason==='PLAYER_TEAM_MISMATCH' || over?.quoted_team_id!==under?.quoted_team_id
+          ?'PLAYER_TEAM_MISMATCH':null);
+        if(exclusion){
+          d.player_price_exclusion={model_version:PLAYER_PRICE_PROTOCOL.id,reason:exclusion};
+        }else{
+          const target={match_id:game.id,projection:d.projection,projected_minutes:projection.minutes??null,
+            line:over.line,over_odds:over.decimal_odds,under_odds:under.decimal_odds,at:decisionAt};
+          let blocked=finite(d.projection)?null:d.reason;
+          if(protocol.parameters!==JSON.stringify(PLAYER_PRICE_PROTOCOL))blocked='PROTOCOL_VERSION_MISMATCH';
+          if(!blocked && history===undefined){
+            try{history=await readPlayerPriceHistory(store,decisionAt,game.id);}
+            catch(error){console.warn('PLAYER_PRICE_HISTORY_READ_FAILED',String(error?.message??error));history=null;}
+          }
+          if(!blocked && history===null)blocked='HISTORY_UNAVAILABLE';
+          const result=pricePlayerPoints(target,blocked?[]:history);
+          if(blocked)result.reason=blocked;
+          const chosen=result.side==='OVER'?over:result.side==='UNDER'?under:null;
+          d.player_price_variant={...result,stake_units:result.selected?1:0,information_at:decisionAt,
+            projected_minutes:target.projected_minutes,over_quote_id:over.id,under_quote_id:under.id,
+            over_odds:over.decimal_odds,under_odds:under.decimal_odds,
+            over_quote_edition_id:over.quote_edition_id,under_quote_edition_id:under.quote_edition_id,
+            early_exit_rule:chosen?.early_exit_rule??null,dnp_rule:chosen?.dnp_rule??null};
+        }
+      }
+    }
     writes.push(store.prepare(`INSERT INTO odds_study_decisions(rule_id,edition_id,match_id,bookmaker,market,subject,quote_id,payload)
       SELECT ?,?,?,?,?,?,?,? WHERE ${clock}<? AND EXISTS
         (SELECT 1 FROM published_forecast_heads WHERE match_id=? AND edition_id=?)
@@ -286,25 +333,38 @@ function observedOutcome(d,game,box,at){
     observed_at:observed,source_url:url};
 }
 
+function settlementWrite(store,table,id,r){
+  // Both table names are constants supplied here, never a request parameter.
+  return store.prepare(`INSERT INTO ${table}(decision_id,observed_at,status,actual,net_units,source_url)
+    SELECT ?1,?2,?3,?4,?5,?6 WHERE ?2<=${clock}
+      AND NOT EXISTS(SELECT 1 FROM ${table} WHERE decision_id=?1 AND observed_at>=?2)
+      AND NOT EXISTS(SELECT 1 FROM ${table} WHERE id=(
+        SELECT id FROM ${table} WHERE decision_id=?1 ORDER BY observed_at DESC LIMIT 1)
+        AND status=?3 AND actual IS ?4 AND net_units IS ?5) ON CONFLICT(decision_id,observed_at) DO NOTHING`)
+    .bind(id,r.observed_at,r.status,r.actual,r.net_units,r.source_url);
+}
+
 export async function settleQuotedDecisions(db,game,box,asOf=new Date().toISOString()){
   const at=utc(asOf),observed=utc(game?.fetched_at),tip=utc(game?.start);
   if(!at||!tip||!observed||!['STATUS_FINAL','STATUS_FINAL_OT'].includes(game.status)||observed<=tip||observed>at||Date.parse(at)>Date.now()||
     !['home','away'].every(s=>Number.isInteger(game[s]?.score)&&game[s].score>=0)||game.home.score===game.away.score)return;
   const store=session(db),rows=await store.prepare(`SELECT d.id,d.payload FROM odds_study_decisions d JOIN published_forecasts p ON p.id=d.edition_id
-    WHERE d.match_id=? AND p.tip=? AND (json_extract(d.payload,'$.selected')=1 OR (d.market='MONEYLINE_OT' AND json_type(d.payload,'$.max_pick')='text' AND json_type(d.payload,'$.side')='text'))`).bind(String(game.id),tip).all();
+    WHERE d.match_id=? AND p.tip=? AND (json_extract(d.payload,'$.selected')=1 OR json_extract(d.payload,'$.player_price_variant.selected')=1 OR (d.market='MONEYLINE_OT' AND json_type(d.payload,'$.max_pick')='text' AND json_type(d.payload,'$.side')='text'))`).bind(String(game.id),tip).all();
   const writes=[];
   for(const row of rows.results){
     const d=JSON.parse(row.payload);
     if(String(game.home.id)!==d.home_team_id || String(game.away.id)!==d.away_team_id)continue;
-    const r=observedOutcome(d,game,box,at);
-    if(!r)continue;
-    writes.push(store.prepare(`INSERT INTO odds_study_settlements(decision_id,observed_at,status,actual,net_units,source_url)
-     SELECT ?1,?2,?3,?4,?5,?6 WHERE ?2<=${clock}
-       AND NOT EXISTS(SELECT 1 FROM odds_study_settlements WHERE decision_id=?1 AND observed_at>=?2)
-       AND NOT EXISTS(SELECT 1 FROM odds_study_settlements WHERE id=(
-         SELECT id FROM odds_study_settlements WHERE decision_id=?1 ORDER BY observed_at DESC LIMIT 1)
-         AND status=?3 AND actual IS ?4 AND net_units IS ?5) ON CONFLICT(decision_id,observed_at) DO NOTHING`)
-      .bind(row.id,r.observed_at,r.status,r.actual,r.net_units,r.source_url));
+    if(d.selected || d.market==='MONEYLINE_OT'){
+      const r=observedOutcome(d,game,box,at);
+      if(r)writes.push(settlementWrite(store,'odds_study_settlements',row.id,r));
+    }
+    const variant=d.player_price_variant;
+    if(variant?.selected){
+      // A refused baseline can still have a selected challenger. The other side
+      // can also have different early-exit treatment, so grade it independently.
+      const r=observedOutcome({...d,...variant},game,box,at);
+      if(r)writes.push(settlementWrite(store,'player_price_settlements',row.id,r));
+    }
   }
   if(writes.length)await store.batch(writes);
 }

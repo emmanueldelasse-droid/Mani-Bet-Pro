@@ -1,5 +1,9 @@
 # Mani Bet Pro · état courant
 
+## ManiBetProMax · simulation des points joueurs · décembre 2026
+
+Le Worker Max compare la règle de deux points et la variante à cote minimale au moment de la décision. Le suivi Winamax dispose de sa propre cohorte. [Protocole](docs/project/EXPERIMENTAL_FEATURES.md#max--points-joueurs-à-la-bonne-cote).
+
 ## ManiBetProMax · 24 novembre 2026 · livraison MacFly
 - Source de production Max · `max/deployed/` · base vérifiée `eaf50684b0a2a522ffdd2170ce3f92b727922063` ; ne pas repartir du prototype `max/wrangler.jsonc`.
 - Incident transmission · trois rapports de 06h44 UTC non reçus ; motif brut et archive initiale non retrouvés.

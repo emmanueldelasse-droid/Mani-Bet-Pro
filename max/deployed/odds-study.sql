@@ -87,3 +87,64 @@ CREATE TABLE IF NOT EXISTS odds_first_party_checks(
 );
 CREATE TRIGGER IF NOT EXISTS odds_board_keep_u BEFORE UPDATE ON odds_first_party_checks BEGIN SELECT RAISE(ABORT,'ODDS_OBSERVATION_FROZEN'); END;
 CREATE TRIGGER IF NOT EXISTS odds_board_keep_d BEFORE DELETE ON odds_first_party_checks BEGIN SELECT RAISE(ABORT,'ODDS_OBSERVATION_FROZEN'); END;
+
+-- Player price challenger v1. This additive migration contains no historical decisions.
+CREATE TABLE IF NOT EXISTS player_price_protocol (
+  id TEXT PRIMARY KEY, activated_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  parameters TEXT NOT NULL CHECK(json_valid(parameters))
+);
+CREATE TRIGGER IF NOT EXISTS player_price_protocol_first BEFORE INSERT ON player_price_protocol
+WHEN EXISTS(SELECT 1 FROM player_price_protocol WHERE id=NEW.id) BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER IF NOT EXISTS player_price_protocol_clock BEFORE INSERT ON player_price_protocol
+WHEN NEW.activated_at IS NOT strftime('%Y-%m-%dT%H:%M:%fZ','now') BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_ACTIVATION_CLOCK'); END;
+CREATE TRIGGER IF NOT EXISTS player_price_protocol_keep_u BEFORE UPDATE ON player_price_protocol BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_PROTOCOL_FROZEN'); END;
+CREATE TRIGGER IF NOT EXISTS player_price_protocol_keep_d BEFORE DELETE ON player_price_protocol BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_PROTOCOL_FROZEN'); END;
+
+-- The baseline and challenger are sealed in ONE decision row, on the same pair of quotes.
+-- All existing odds_decision_* and published_forecasts guards also apply.
+CREATE TRIGGER IF NOT EXISTS player_price_pair_guard BEFORE INSERT ON odds_study_decisions
+WHEN json_type(NEW.payload,'$.player_price_variant') IS NOT NULL AND NOT EXISTS (
+ SELECT 1 FROM json_each(NEW.payload) x JOIN player_price_protocol p ON p.id=json_extract(x.value,'$.model_version')
+ WHERE x.key='player_price_variant' AND x.type='object' AND NEW.market='PLAYER_POINTS_OT'
+ AND NEW.rule_id='published-sportsbook-markets-v1' AND p.activated_at<=json_extract(x.value,'$.information_at')
+ AND strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(x.value,'$.information_at'))=json_extract(x.value,'$.information_at')
+ AND json_extract(x.value,'$.information_at')<=NEW.decided_at
+ AND json_type(x.value,'$.selected') IN ('true','false')
+ AND json_extract(x.value,'$.stake_units')=json_extract(x.value,'$.selected')
+ AND (json_type(x.value,'$.training.latest_available_at') IS NULL OR json_type(x.value,'$.training.latest_available_at')='null'
+   OR json_extract(x.value,'$.training.latest_available_at')<json_extract(x.value,'$.information_at'))
+ AND EXISTS(SELECT 1 FROM odds_study_quotes o JOIN odds_study_quotes u ON u.id=json_extract(x.value,'$.under_quote_id')
+     WHERE o.id=json_extract(x.value,'$.over_quote_id') AND o.side='OVER' AND u.side='UNDER'
+      AND u.rule_id=o.rule_id AND o.rule_id=NEW.rule_id AND u.bookmaker=o.bookmaker AND o.bookmaker=NEW.bookmaker
+      AND u.match_id=o.match_id AND o.match_id=NEW.match_id AND u.market=o.market AND o.market=NEW.market
+      AND u.subject=o.subject AND o.subject=NEW.subject AND o.group_key=u.group_key AND o.observed_at=u.observed_at
+      AND json_extract(o.payload,'$.quoted_team_id')=json_extract(u.payload,'$.quoted_team_id')
+      AND EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.offered_quote_ids') offered WHERE offered.value=o.id)
+      AND EXISTS(SELECT 1 FROM json_each(NEW.payload,'$.offered_quote_ids') offered WHERE offered.value=u.id)
+      AND o.received_at<=NEW.decided_at AND u.received_at<=NEW.decided_at AND p.activated_at<=o.observed_at
+      AND o.observed_at<=json_extract(x.value,'$.information_at')
+      AND o.decimal_odds=json_extract(x.value,'$.over_odds') AND u.decimal_odds=json_extract(x.value,'$.under_odds')
+      AND json_extract(o.payload,'$.line')=json_extract(u.payload,'$.line') AND json_extract(o.payload,'$.line')=json_extract(x.value,'$.line')
+      AND (json_extract(x.value,'$.selected')=0 OR (
+       json_extract(x.value,'$.reason')='SELECTED' AND json_extract(x.value,'$.decimal_odds')=CASE json_extract(x.value,'$.side')
+         WHEN 'OVER' THEN o.decimal_odds WHEN 'UNDER' THEN u.decimal_odds END)))
+ )
+BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_INVALID_COMPARISON'); END;
+
+CREATE TABLE IF NOT EXISTS player_price_settlements (
+  id INTEGER PRIMARY KEY, decision_id INTEGER NOT NULL REFERENCES odds_study_decisions(id),
+  observed_at TEXT NOT NULL, settled_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  status TEXT NOT NULL CHECK(status IN('WON','LOST','PUSH','VOID','UNSETTLEABLE')),
+  actual REAL,net_units REAL,source_url TEXT NOT NULL, UNIQUE(decision_id,observed_at), CHECK(observed_at<=settled_at)
+);
+CREATE TRIGGER IF NOT EXISTS player_price_settlement_clock BEFORE INSERT ON player_price_settlements
+WHEN NEW.settled_at IS NOT strftime('%Y-%m-%dT%H:%M:%fZ','now') OR NOT EXISTS (
+ SELECT 1 FROM odds_study_decisions d JOIN published_forecasts p ON p.id=d.edition_id WHERE d.id=NEW.decision_id
+ AND json_extract(d.payload,'$.player_price_variant.selected')=1 AND p.tip<NEW.observed_at)
+BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_RESULT_CLOCK'); END;
+CREATE TRIGGER IF NOT EXISTS player_price_settlement_first BEFORE INSERT ON player_price_settlements
+WHEN EXISTS(SELECT 1 FROM player_price_settlements WHERE id=NEW.id OR (decision_id=NEW.decision_id AND observed_at=NEW.observed_at))
+BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER IF NOT EXISTS player_price_settlement_keep_u BEFORE UPDATE ON player_price_settlements BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_RESULT_FROZEN'); END;
+CREATE TRIGGER IF NOT EXISTS player_price_settlement_keep_d BEFORE DELETE ON player_price_settlements BEGIN SELECT RAISE(ABORT,'PLAYER_PRICE_RESULT_FROZEN'); END;
+INSERT OR IGNORE INTO player_price_protocol(id,parameters) VALUES('player-points-fair-price-v1','{"id":"player-points-fair-price-v1","simulation_only":true,"history_days":90,"min_expected_return":0.05,"min_observations":50,"min_matches":10,"min_similar_points_observations":12,"min_similar_points_matches":3,"points_radius":5,"minutes_radius":8,"pooled_prior_weight":24,"description":"On applique à la projection du jour les écarts entre points réels et prévus de joueurs ayant participé à des matchs antérieurs. On privilégie les projections proches en points et en minutes. La cote minimale vise 5 % de rendement théorique, remboursement inclus. Les probabilités sont conditionnelles à la participation du joueur."}');

@@ -197,3 +197,4 @@ Fallback 404 · `worker.js:434` · puis `env.ASSETS.fetch` si binding présent.
 - GET /api/slate · analyses ESPN direct + rapport MacFly validé (lecture seule).
 - GET /api/health, /api/events, / (interface) ; aucun endpoint mutation exposé.
 - Rapport MacFly via KV Max uniquement, pas d'API GPT payante ni de service binding historique.
+- GET /api/player-price-study · simulation appariée des points joueurs par bookmaker · décisions et contrôles avant match · MAX_JOURNAL en lecture seule.
