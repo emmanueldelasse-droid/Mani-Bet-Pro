@@ -114,8 +114,15 @@ async function sealReadings(db,edition,quotes){
     const ids=new Set(result.receipt.quotes.filter(q=>q.status==='STORED').map(q=>q.quote_id));
     for(const row of result.decisions){
       const d=JSON.parse(row.payload);
-      if(ids.has(d.quote_id))decisions.set(row.id,{id:row.id,decided_at:row.decided_at,quote_id:d.quote_id,
-        selected:d.selected,stake_units:d.stake_units,reason:d.reason});
+      const v=d.player_price_variant;
+      // A reference without a direction has no chosen quote. Its paired
+      // challenger still used two exact source receipts, even when it also passed.
+      const evidence=v?[v.over_quote_id,v.under_quote_id]:d.quote_id!=null?[d.quote_id]:(d.offered_quote_ids??[]);
+      const matched=evidence.filter(id=>ids.has(id));
+      if(!matched.length)continue;
+      decisions.set(row.id,{id:row.id,decided_at:row.decided_at,quote_id:d.quote_id??null,matched_quote_ids:matched,
+        selected:d.selected,stake_units:d.stake_units,reason:d.reason,
+        ...(v?{player_price_variant:{selected:v.selected,side:v.side,stake_units:v.stake_units,reason:v.reason}}:{})});
     }
     receipts.push(result.receipt);
     // A transient failure of an earlier observation must keep later readings out of the decision tally.

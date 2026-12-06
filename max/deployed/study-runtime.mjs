@@ -5,7 +5,7 @@ import {publishQueuedEdition} from './publication-runtime.mjs';
 import {assessPublished} from './published-evaluation.mjs';
 import {processLearningReview} from './learning.mjs';
 import {settleQuotedDecisions} from './odds-study.mjs';
-import {captureReportOdds} from './odds-feed.mjs';
+import {captureReportOdds,resumeReportOdds,retryTransientReportIntake} from './odds-feed.mjs';
 export {promptLabSummary};
 import { ADVANCED_VERSION } from './advanced.mjs';
 import { POINTS_VERSION, projectPlayerPoints } from './points.mjs';
@@ -449,6 +449,15 @@ async function bootstrapContext(env,id) {
 }
 export async function handleResearchQueue(batch,env,validateResearch){
   for(const message of batch.messages){
+    if(message.body?.type==='retry_transient_report_intake'){
+      await retryTransientReportIntake(env,message.body.id);
+      message.ack();continue;
+    }
+    if(message.body?.type==='resume_report_odds'){
+      const after=message.body.after_id;
+      if(Number.isSafeInteger(after)&&after>=0)await resumeReportOdds(env,after);
+      message.ack();continue;
+    }
     if(message.body?.type==='learning_review'){
       const id=message.body.id;
       if(typeof id==='string' && id.length>0 && id.length<=200){
@@ -500,18 +509,21 @@ export async function handleResearchQueue(batch,env,validateResearch){
     }
     if(!Number.isFinite(Date.parse(timestamp))){message.ack();continue;}
     const db=primary(env.MAX_JOURNAL);
-    const receipt=await db.prepare('SELECT received_at,report_json FROM macfly_inbox WHERE match_id=? AND generated_at=?')
+    const receipt=await db.prepare('SELECT id,received_at,report_json FROM macfly_inbox WHERE match_id=? AND generated_at=?')
       .bind(id,new Date(timestamp).toISOString()).first();
     if(!receipt)throw Error('Editorial receipt missing: '+id);
-    const row=await db.prepare('SELECT context FROM study_context WHERE match_id=?').bind(id).first();
-    const ctx=row?JSON.parse(row.context):await bootstrapContext(env,id);
-    if(ctx){
-      const update=await refreshStudy(db,ctx,validateResearch,{persistContext:!row,delivery:true});
-      if(update){
-        await publishQueuedEdition(env,id,validateResearch,update);
-        await captureReportOdds(env,id,receipt,ctx);
+    let ctx=null,quoteResult;
+    try{
+      const row=await db.prepare('SELECT context FROM study_context WHERE match_id=?').bind(id).first();
+      ctx=row?JSON.parse(row.context):await bootstrapContext(env,id);
+      if(ctx){
+        const update=await refreshStudy(db,ctx,validateResearch,{persistContext:!row,delivery:true});
+        if(update)await publishQueuedEdition(env,id,validateResearch,update);
       }
+    }finally{
+      quoteResult=await captureReportOdds(env,id,receipt,ctx);
     }
+    if(quoteResult?.retry){message.retry({delaySeconds:30});continue;}
     message.ack();
   }
 }

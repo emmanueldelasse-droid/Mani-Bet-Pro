@@ -22,6 +22,16 @@ python3 max/deployed/release/cloudflare-upload.py max/deployed > /tmp/verify-max
 
 Utiliser la base `manibetpromax-journal`. Y appliquer dans l’ordre les schémas `research-journal.sql`, `market-study.sql`, `study-runtime.sql`, puis `prompt-lab.sql`, `prompt-lab-score.sql`, `prompt-lab-supplements.sql`, `published-forecasts.sql`, `published-assessment.sql`, `odds-study.sql`, `learning.sql`, `player-odds-coverage.sql` et `odds-intake.sql` du même commit. Le binding D1 porte le nom `MAX_JOURNAL`. Les données préexistantes restent dans le KV `MAX_STATE`. La configuration du Worker est dans `max/deployed/wrangler.json`.
 
+Pour une base existante déjà à la version 0.12.3, appliquer la migration additive à la fin de `odds-study.sql`, à partir de `-- Player price challenger v1.`, avant de servir la nouvelle version. Après publication, contrôler `/api/player-price-study` puis relire les deux cotes et l’heure serveur de la première décision réelle avant le coup d’envoi. Les anciennes sélections restent dans l’historique. La comparaison commence avec la première paire de prix reçue après activation.
+
+Sur une base ayant déjà le premier garde de la version 0.13.0, rejouer cette même migration. Elle installe `player_price_pair_guard_v2` avant de retirer la première version et conserve l’heure d’activation. Les vérifications du nouveau garde sont réparties sur plusieurs instructions pour respecter la limite de profondeur SQL de D1. Vérifier ensuite que la compilation de l’insertion réussit, sans écrire de décision fictive.
+
+```sql
+EXPLAIN INSERT INTO odds_study_decisions
+  (rule_id,edition_id,match_id,bookmaker,market,subject,quote_id,payload)
+  SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE 0;
+```
+
 La commande suivante génère le programme d’envoi pour le connecteur. Remplacer `COMMIT_SHA` par le commit de la copie de travail propre.
 
 ```sh
@@ -41,3 +51,14 @@ Vérifier le déploiement actif par relecture. L’observabilité et le cron exi
 Après activation du Worker, lire les rencontres à venir dans `/api/slate`. Pour chacune, envoyer une notification privée `{"type":"publish_forecast","match_id":"IDENTIFIANT_ESPN"}` dans la file existante. Vérifier `published_at < tip` dans `published_forecasts` et retrouver l’édition dans `/api/game?id=IDENTIFIANT_ESPN`. L’horodatage de publication provient de D1.
 
 Après vérification des éditions, la notification unique `{"type":"bootstrap_observed_odds","date":"AAAAMMJJ"}` relève le tableau ESPN de la journée et les offres joueurs disponibles. La cadence normale reprend ensuite les deux opérations. Les observations portant sur un match déjà commencé sont exclues.
+
+## Contrôler la collecte et le règlement des points joueurs
+
+Sur la version 0.13.1, installer les ajouts de schéma `player_price_result_checks` dans `odds-study.sql` et `macfly_odds_report_checks` dans `odds-intake.sql` avant d’activer le Worker. Vérifier la version servie puis installer les deux déclencheurs UTC définis dans `wrangler.json`. En cas de retour à 0.13.0, retirer d’abord le déclencheur du quart d’heure. Cette ancienne version traite tout déclencheur comme un passage sportif.
+
+- Le passage sportif reste à `0 */6 * * *`. Les fenêtres peuvent être préparées douze heures avant le match. La collecte des prix joueurs commence au plus tôt six heures avant l’entre-deux.
+- Le passage technique à `7,22,37,52 * * * *` vérifie les réceptions MacFly encore exploitables et les fenêtres manquantes à partir des éditions déjà publiées. La file reprend les travaux éligibles dans leur délai initial.
+- Dans `/api/player-price-study`, rapprocher pour chaque match les joueurs suivis, les paires de prix observées et les décisions. Pour Winamax, rapprocher les déclarations des rapports MacFly et les doubles reçus. Une fiche non consultée laisse la couverture inconnue.
+- Dans `/api/health`, consulter `sources.player_price_result_replay` après un passage sportif. Dans le bilan comparatif, une journée est entièrement réglée quand toutes ses lignes sélectionnées ont un résultat pour chaque moteur qui les a retenues. Une issue dont le règlement du bookmaker reste inconnu doit rester identifiable.
+
+La version 0.13.2 conserve le libellé de la carte Points et la version de lecture avec les deux reçus LineSmart. Les indicateurs de rendement prospectif et les 30 journées de référence proviennent du sous-ensemble `market_verified`. Les anciennes paires restent datées et consultables. Pour la rencontre Clippers–Minnesota du 6 décembre, le script [repair-clippers-20261206.sql](repair-clippers-20261206.sql) archive l’état du premier relevé en échec avant de rendre de nouveau la fenêtre éligible. Il vérifie le match, l’horaire, l’état de la fenêtre et l’absence de tout prix joueur déjà enregistré.

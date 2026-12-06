@@ -80,3 +80,22 @@ test('a quota failure is audited four times, then a deliberate replay can seal t
   assert.equal(repaired.receipt.quotes[0].observed_at,prices[0].observed_at);
   assert.equal((await sealObservedMarkets(env,item.id)).attempts,5);
 });
+
+test('private two-sided Winamax receipt includes a paired decision when the reference has no direction',async t=>{
+  const {db}=setup(t),now=iso(Date.now());
+  const c={...g,checked_at:now,independent_analysis:{advanced:{player_points:{
+    home:{players:[{id:'1001',name:'Joueur',predicted_points_if_active:21}]},away:{players:[]}
+  }}}};
+  const edition=await savePublishedForecast(db,c,now,c);
+  const prices=['OVER','UNDER'].map(side=>({match_id:c.id,home_team_id:c.home.id,away_team_id:c.away.id,event_start:edition.tip,
+    bookmaker:'Winamax',source:'MACFLY',source_url:'https://www.winamax.fr/paris-sportifs/match/876543',
+    market:'PLAYER_POINTS_OT',period:'FULL_GAME_OT',player_id:'1001',team_id:c.home.id,observed_at:now,side,line:21,decimal_odds:1.9}));
+  const r=await submitObservedMarkets({MAX_JOURNAL:db},edition,prices);
+  assert.equal(r.status,'SEALED');assert.equal(r.receipt.decisions.length,1);
+  const d=r.receipt.decisions[0];
+  assert.equal(d.quote_id,null);assert.equal(d.reason,'NO_DIRECTION');
+  assert.deepEqual([...d.matched_quote_ids].sort(),r.receipt.quotes.map(q=>q.quote_id).sort());
+  assert.equal(d.player_price_variant.reason,'INSUFFICIENT_HISTORY');
+  const repeated=await sealObservedMarkets({MAX_JOURNAL:db},r.id);
+  assert.deepEqual(repeated.receipt.decisions,r.receipt.decisions);
+});

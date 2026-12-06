@@ -34,8 +34,8 @@ test('one-time v25 repair preserves every original field before resetting only d
   assert.equal(JSON.stringify(JSON.parse(snapshot.window_json)),JSON.stringify(window));
   assert.deepEqual(JSON.parse(snapshot.tasks_json),before.map(t=>({...t})));
   assert.equal(snapshot.captured_at,at);assert.deepEqual(rows().map(x=>x.status),['PROJECTED','HTTP_403','HTTP_429','OBSERVED','PROJECTED']);
-  assert.equal(rows()[1].observed_at,before[1].observed_at);assert.equal(sent.length,1);
-  assert.deepEqual((await resumeUnsentPlayerMarkets(env)).windows,[]);assert.equal(sent.length,1);
+  assert.equal(rows()[1].observed_at,before[1].observed_at);assert.equal(sent.filter(s=>!s.msg.recovery).length,1);
+  assert.deepEqual((await resumeUnsentPlayerMarkets(env)).windows,[]);assert.equal(sent.filter(s=>!s.msg.recovery).length,1);
   assert.throws(()=>db.prepare('DELETE FROM player_odds_transport_repairs').run(),/IMMUTABLE/);
 });
 test('busy lease retries, dispatch failure recovers, and post-tip candidates remain closed',async t=>{
@@ -45,7 +45,7 @@ test('busy lease retries, dispatch failure recovers, and post-tip candidates rem
   const failing={...env,MAX_RESEARCH_QUEUE:{send:async()=>{throw Error('SIMULATED_OUTAGE');}}};
   await assert.rejects(resumeUnsentPlayerMarkets(failing),/SIMULATED_OUTAGE/);
   assert.equal(db.prepare('SELECT count(*) AS n FROM player_odds_transport_repairs').first().n,1);
-  assert.equal((await resumeUnsentPlayerMarkets(env)).busy,false);assert.equal(sent.length,1);
+  assert.equal((await resumeUnsentPlayerMarkets(env)).busy,false);assert.equal(sent.filter(s=>!s.msg.recovery).length,1);
   add(1);t.mock.timers.setTime(Date.parse(start));
-  assert.deepEqual((await resumeUnsentPlayerMarkets(env)).windows,[]);assert.equal(sent.length,1);
+  assert.deepEqual((await resumeUnsentPlayerMarkets(env)).windows,[]);assert.equal(sent.filter(s=>!s.msg.recovery).length,1);
 });

@@ -1,5 +1,7 @@
 /** Validation supplement: no paid provider, no changes to existing schedules. */
 import core from './worker.mjs';
+import {resumeReportOdds} from './odds-feed.mjs';
+import {repairPlayerCoverageWindows} from './player-odds-coverage.mjs';
 import {POINTS_VERSION,auditPlayerHistory,playerAuditInputSignature} from './points.mjs';
 import {HEALTH_MAX_AGE_MS} from './cadence.mjs';
 export const QUALITY_VERSION='max-quality-0.1.0';
@@ -43,6 +45,17 @@ export async function refreshPlayerValidation(kv,now=new Date()){
  return {state:'UPDATED',writes:1,paired_predictions:audit.paired_predictions,
   evaluated_games:audit.evaluated_games,status:audit.status};
 }
+const maintenanceKey='max:player-price-maintenance:last';
+async function priceMaintenance(controller,env){
+ const scheduledAt=new Date(controller.scheduledTime??Date.now()).toISOString();
+ const [reports,windows]=await Promise.allSettled([resumeReportOdds(env),repairPlayerCoverageWindows(env)]);
+ const failed=[reports,windows].find(r=>r.status==='rejected');
+ const receipt={scheduled_at:scheduledAt,checked_at:new Date().toISOString(),status:failed?'ERROR':'OK',
+  report_prices:reports.status==='fulfilled'?{status:'OK',...reports.value}:{status:'ERROR'},
+  player_windows:windows.status==='fulfilled'?{status:'OK',windows_checked:windows.value.length}:{status:'ERROR'}};
+ await env.MAX_STATE.put(maintenanceKey,JSON.stringify(receipt),{expirationTtl:7*86400});
+ if(failed)throw failed.reason;
+}
 export default {
  async fetch(request,env,ctx){
   const path=new URL(request.url).pathname;
@@ -56,12 +69,19 @@ export default {
   const result=await core.fetch(request,env,ctx);
   if(request.method==='GET'&&path==='/api/health'&&result.ok){
    const data=await result.json();
-   return response({...data,quality_version:QUALITY_VERSION,points_version:POINTS_VERSION});
+   const receipt=await env.MAX_STATE.get(maintenanceKey,{type:'json'});
+   const last=receipt?.checked_at;
+   const player_price_maintenance={status:'AWAITING_FIRST_CHECK',...receipt,expected_interval_minutes:15,
+    stale:last?Date.now()-Date.parse(last)>30*60000:null};
+   return response({...data,quality_version:QUALITY_VERSION,points_version:POINTS_VERSION,player_price_maintenance});
   }
   return result;
  },
  async queue(batch,env,ctx){return core.queue(batch,env,ctx);},
  async scheduled(controller,env,ctx){
+  if(controller.cron==='7,22,37,52 * * * *'){
+   return priceMaintenance(controller,env);
+  }
   await core.scheduled(controller,env,ctx);
   try{console.log('[MAX_PLAYER_VALIDATION]',JSON.stringify(await refreshPlayerValidation(env.MAX_STATE)));}
   catch(error){console.error('[MAX_PLAYER_VALIDATION_FAILURE]',String(error?.message??'Unknown error').slice(0,180));}

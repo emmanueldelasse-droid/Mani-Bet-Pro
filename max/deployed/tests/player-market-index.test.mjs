@@ -63,3 +63,19 @@ test('un index redirigé en 302 ne fournit aucun profil',async()=>{
   }});
   assert.equal(calls,1);assert.equal(result.http_status,302);assert.deepEqual(result.players,[]);
 });
+
+test('shared LineSmart fixture identity preserves LA Clippers home and away, without conflating the Lakers',()=>{
+  const wolves={id:'16',abbreviation:'MIN',name:'Minnesota Timberwolves'};
+  for(const name of ['LA Clippers','Los Angeles Clippers']){
+    const clippers={id:'12',abbreviation:'LAC',name};
+    const away={...game,start:'2026-12-07T00:00:00Z',away:clippers,home:wolves};
+    const home={...game,start:'2026-12-03T03:30:00Z',home:clippers,away:wolves};
+    assert.equal(playerMarketIndexUrl(away),'https://linesmart.app/nba/games/la-clippers-at-minnesota-timberwolves-2026-12-06/');
+    assert.equal(playerMarketIndexUrl(home),'https://linesmart.app/nba/games/minnesota-timberwolves-at-la-clippers-2026-12-02/');
+    const doc=html().replaceAll('brooklyn-nets-at-minnesota-timberwolves-2026-11-23','la-clippers-at-minnesota-timberwolves-2026-12-06')
+      .replaceAll('Brooklyn Nets','LA Clippers').replaceAll('BKN F','LAC F').replaceAll('2026-11-23T19:30','2026-12-06T19:00');
+    assert.equal(parsePlayerMarketIndex(doc,away,'2026-12-06T17:00:00Z').players.length,2);
+    assert.equal(parsePlayerMarketIndex(doc.replace('LA Clippers','Los Angeles Lakers'),away,'2026-12-06T17:00:00Z').status,'UNAVAILABLE');
+    assert.equal(playerMarketIndexUrl({...away,away:{id:'13',name:'Los Angeles Lakers'}}),'https://linesmart.app/nba/games/los-angeles-lakers-at-minnesota-timberwolves-2026-12-06/');
+  }
+});
